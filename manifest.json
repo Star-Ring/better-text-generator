@@ -1,0 +1,207 @@
+{
+  "manifestVersion": 2,
+  "id": "better-text-generator",
+  "name": {
+    "en": "Better Text Generator",
+    "zh-CN": "更好的文本生成器"
+  },
+  "version": "1.0",
+  "description": {
+    "en": "Configure OpenAI-compatible/Anthropic API providers or reuse CodexHost models to generate session titles, Git commit messages, PR descriptions, branch names, and clean voice transcripts across Desktop and Web.",
+    "zh-CN": "更好的文本生成插件：通过配置自定义 API（OpenAI 兼容 / Anthropic）或直接复用 CodexHost 当前模型，跨 Desktop 与 Web 快速生成会话标题、Git 提交信息、PR 描述、分支名称并整理语音转写文本；支持单会话 AI/原生标题即时切换与可选生成工作台（Beta）。"
+  },
+  "details": {
+    "en": "## Better Text Generator for CodexHost\n\nGenerate short operational texts—**session titles**, **Git commit messages / PR descriptions / branch names**, **voice transcription cleanup**, and **quick short texts**—without spinning up a full coding agent.\n\n### Highlights\n\n- **Bring Your Own API or Reuse CodexHost Models**: Connect any OpenAI-compatible (`/v1/models`, `/v1/chat/completions`) or Anthropic (`/v1/messages`) endpoint (including local relays such as `http://localhost:11434/v1`), or route directly to models already connected in **CodexHost**.\n- **Global & Per-Session AI / Native Title Controls**: Switch globally between **Auto-First AI + Manual**, **Manual AI**, and **Native** titles, and toggle any session between custom AI and CodexHost native titles in its `...` More menu with automatic title snapshot & restore.\n- **Hideable Inline Controls**: Minimal `✦` buttons in session rows (auto-hide after first AI title), session `...` More menu (between Archive and Delete), chat composer toolbar, and Git commit boxes—all toggleable.\n- **Optional Generation Workbench (Beta)**: Disabled by default; enable in Settings to unlock the Workbench tab plus its draggable edge-tucked floating widget and keyboard shortcut.\n\n### Privacy & Credential Storage\n\n- API keys are persisted only in `$CODEXHOST_DATA_DIR/host-extension-data/better-text-generator/provider-credentials.json` with `0600` permissions and are never written to `settings.json` or returned to frontend views.",
+    "zh-CN": "## 更好的文本生成器（Better Text Generator）\n\n无需启动完整的编程智能体，即可快速生成日常开发中的轻量短文本：**会话标题**、**Git 提交信息 / Pull Request 描述 / 分支名称**、**语音转写文本整理**与**自由短文本**。\n\n### 核心特性\n\n- **自定义 API 与 CodexHost 当前模型双轨支持**：支持任意 OpenAI 兼容接口（含 `http://localhost:11434/v1` 等本地模型服务、Ollama、DeepSeek、OpenRouter 等）与 Anthropic 接口，也可直接选用当前 **CodexHost** 已接入的原生与 Harness 模型。\n- **总开关 + 单会话 AI / 原生真实切换**：全局自由切换「新会话自动生成 + 手动生成」「仅手动 AI 生成」或「使用原生标题」；在任意会话「更多 (`...`)」菜单中可在自定义 AI 标题与 CodexHost 原生标题间真实切换并自动保留/还原原标题。\n- **可隐藏的多处内联按键**：支持在会话行前（首次生成标题后自动隐藏）、会话「更多」菜单（归档与删除之间）、聊天输入框工具栏与 Git 提交框旁一键触发生成，随时可一键隐藏。\n- **可选生成工作台（Beta）**：默认关闭，按需在设置中开启后解锁顶部工作台标签页，以及可拖动贴边半隐藏的右下角悬浮挂件与快捷键。\n\n### 隐私与凭据安全\n\n- 所有 API 密钥仅保存在 `$CODEXHOST_DATA_DIR/host-extension-data/better-text-generator/provider-credentials.json`（`0600` 权限），绝不写入 `settings.json`，也不会以明文形式下发到前端页面。"
+  },
+  "author": "Star-Ring",
+  "repository": "https://github.com/Star-Ring/better-text-generator",
+  "categories": [
+    "tools",
+    "workflow"
+  ],
+  "icon": "assets/icon.png",
+  "screenshots": [
+    "assets/screenshot-page.png",
+    "assets/screenshot-wizard.png",
+    "assets/screenshot-workbench.png"
+  ],
+  "settingsSchema": [
+    {
+      "key": "titleGenerationMode",
+      "type": "select",
+      "label": {
+        "en": "Session Title Mode (Global Switch)",
+        "zh-CN": "会话标题生成总开关"
+      },
+      "description": {
+        "en": "Automatically generate AI titles for new sessions with manual controls enabled by default, or switch to manual-only / native. Individual sessions can override this.",
+        "zh-CN": "默认新会话自动生成 AI 标题并支持手动触发；也可切换为仅手动 AI 或沿用原生标题，单个会话可独立覆盖。"
+      },
+      "options": [
+        { "value": "auto-first", "label": { "en": "Auto for New Sessions + Manual (Recommended)", "zh-CN": "新会话自动生成 + 手动生成（推荐）" } },
+        { "value": "manual", "label": { "en": "Manual AI Trigger Only", "zh-CN": "仅手动 AI 生成" } },
+        { "value": "native", "label": { "en": "Use Native Titles", "zh-CN": "使用原生标题（关闭全局 AI）" } }
+      ],
+      "default": "auto-first"
+    },
+    {
+      "key": "showInlineControls",
+      "type": "boolean",
+      "label": {
+        "en": "Show Inline Action Buttons",
+        "zh-CN": "显示会话与提交框快捷按键"
+      },
+      "description": {
+        "en": "Show hideable minimal AI buttons in session rows, composer toolbar, and Git commit boxes.",
+        "zh-CN": "在会话行前、输入框工具栏与 Git 提交框旁显示可隐藏的极简 AI 生成按键。"
+      },
+      "default": true
+    },
+    {
+      "key": "hideAfterFirstTitle",
+      "type": "boolean",
+      "label": {
+        "en": "Auto-hide Row Button After First AI Title",
+        "zh-CN": "首次生成标题后自动隐藏该会话行前按键"
+      },
+      "description": {
+        "en": "Hide the session's row button automatically after its first AI title is generated (still available in More menu).",
+        "zh-CN": "会话首次生成 AI 标题后自动隐藏该行前按键，后续仍可在「更多」菜单中重新生成。"
+      },
+      "default": true
+    },
+    {
+      "key": "showComposerButton",
+      "type": "boolean",
+      "label": {
+        "en": "Show Composer Toolbar Icon Button",
+        "zh-CN": "在输入框工具栏显示极简按键"
+      },
+      "description": {
+        "en": "Dock a minimal spark icon button next to + in the chat composer toolbar.",
+        "zh-CN": "在聊天输入框工具栏 + 旁停靠极简 ✦ 图标按键。"
+      },
+      "default": true
+    },
+    {
+      "key": "showWidget",
+      "type": "boolean",
+      "label": {
+        "en": "Show Draggable Floating Widget (Workbench Beta)",
+        "zh-CN": "显示主窗口快捷悬浮窗（工作台 Beta）"
+      },
+      "description": {
+        "en": "Requires Generation Workbench (Beta) enabled. Show the draggable floating pill across Desktop and Web.",
+        "zh-CN": "需先开启「启用生成工作台（Beta）」。在 Desktop 与 Web 主页面显示可自由拖动的快捷悬浮窗。"
+      },
+      "default": true
+    },
+    {
+      "key": "widgetAutoTuck",
+      "type": "boolean",
+      "label": {
+        "en": "Auto-tuck Floating Widget at Edge (Workbench Beta)",
+        "zh-CN": "悬浮窗默认贴边隐藏（工作台 Beta）"
+      },
+      "description": {
+        "en": "Requires Generation Workbench (Beta) enabled. Keep the floating pill tucked at the viewport edge when idle.",
+        "zh-CN": "需先开启「启用生成工作台（Beta）」。空闲时默认吸附在屏幕边缘半隐藏，悬停滑出并支持自由拖动。"
+      },
+      "default": true
+    },
+    {
+      "key": "streamMode",
+      "type": "select",
+      "label": {
+        "en": "Streaming Response",
+        "zh-CN": "流式响应"
+      },
+      "description": {
+        "en": "Control how streamed text is revealed in the workbench and widget.",
+        "zh-CN": "控制生成结果在工作台与快捷挂件中的流式呈现方式。"
+      },
+      "options": [
+        { "value": "paragraph", "label": { "en": "Show completed paragraphs", "zh-CN": "显示已完成的段落" } },
+        { "value": "token", "label": { "en": "Stream tokens live", "zh-CN": "逐字流式显示" } },
+        { "value": "complete", "label": { "en": "Show once completed", "zh-CN": "完成后一次性显示" } }
+      ],
+      "default": "paragraph"
+    },
+    {
+      "key": "reasoningEffort",
+      "type": "select",
+      "label": {
+        "en": "Reasoning Effort",
+        "zh-CN": "推理档位"
+      },
+      "description": {
+        "en": "Optional reasoning effort passed to compatible models (automatically omitted if unsupported).",
+        "zh-CN": "传给支持推理调节的模型的档位，若上游模型不支持会自动回退关闭。"
+      },
+      "options": [
+        { "value": "off", "label": { "en": "Standard (Off)", "zh-CN": "标准（关闭推理）" } },
+        { "value": "minimal", "label": { "en": "Minimal", "zh-CN": "极速（Minimal）" } },
+        { "value": "low", "label": { "en": "Low", "zh-CN": "轻量（Low）" } },
+        { "value": "medium", "label": { "en": "Medium", "zh-CN": "均衡（Medium）" } },
+        { "value": "high", "label": { "en": "High", "zh-CN": "深入（High）" } },
+        { "value": "max", "label": { "en": "Max", "zh-CN": "最高（Max）" } }
+      ],
+      "default": "off"
+    },
+    {
+      "key": "workbenchEnabled",
+      "type": "boolean",
+      "label": {
+        "en": "Enable Generation Workbench (Beta)",
+        "zh-CN": "启用生成工作台（Beta）"
+      },
+      "description": {
+        "en": "Experimental feature, disabled by default. Enables the Workbench tab, floating quick widget, and Alt+Shift+G shortcut.",
+        "zh-CN": "实验性功能，默认关闭。开启后在「更好的文本生成器」页面显示「生成工作台（Beta）」标签页，并解锁右下角快捷悬浮窗与快捷键。"
+      },
+      "default": false
+    },
+    {
+      "key": "shortcutEnabled",
+      "type": "boolean",
+      "label": {
+        "en": "Enable Keyboard Shortcut (Alt+Shift+G, Workbench Beta)",
+        "zh-CN": "启用快捷键（Alt+Shift+G / ⌥⇧G，工作台 Beta）"
+      },
+      "description": {
+        "en": "Requires Generation Workbench (Beta) enabled. Toggle the quick Workbench drawer with Alt+Shift+G.",
+        "zh-CN": "需先开启「启用生成工作台（Beta）」。按 Alt+Shift+G（macOS 为 ⌥⇧G）快速打开或收起快捷工作台抽屉。"
+      },
+      "default": true
+    }
+  ],
+  "page": {
+    "apiVersion": 1,
+    "entry": "page/index.mjs",
+    "style": "page/style.css",
+    "title": {
+      "en": "Better Text Generator",
+      "zh-CN": "更好的文本生成器"
+    }
+  },
+  "widget": {
+    "apiVersion": 1,
+    "entry": "widget/index.mjs",
+    "style": "widget/style.css"
+  },
+  "desktop": {
+    "apiVersion": 1,
+    "script": "desktop/index.js",
+    "style": "desktop/style.css"
+  },
+  "web": {
+    "apiVersion": 1,
+    "entry": "web/index.mjs",
+    "style": "web/style.css"
+  },
+  "backend": {
+    "apiVersion": 1,
+    "entry": "backend/index.mjs"
+  }
+}

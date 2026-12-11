@@ -1,0 +1,98 @@
+/* Codex Desktop 宿主内联按键与会话菜单样式（零槽位冲突） */
+
+.cx-tg-desktop-row-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.56;
+  width: 18px;
+  height: 18px;
+  margin-right: 4px;
+  padding: 0;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+
+.cx-tg-desktop-row-btn:hover {
+  opacity: 1;
+  background: rgba(94, 114, 216, 0.16);
+}
+
+.cx-tg-desktop-row-btn[data-busy="true"] {
+  opacity: 1;
+  cursor: progress;
+}
+
+.cx-tg-desktop-menu-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.cx-tg-desktop-menu-sep {
+  height: 1px;
+  margin: 4px 8px;
+  background: rgba(128, 128, 128, 0.22);
+}
+
+.cx-tg-desktop-menuitem {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.cx-tg-desktop-menuitem:hover {
+  background: rgba(128, 128, 128, 0.14);
+}
+
+.cx-tg-desktop-menuitem-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--cx-page-accent, #5e72d8);
+}
+
+.cx-tg-desktop-menuitem[data-ai="false"] .cx-tg-desktop-menuitem-icon {
+  color: currentColor;
+  opacity: 0.6;
+}
+
+.cx-tg-desktop-menuitem-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cx-tg-desktop-menuitem-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(128, 128, 128, 0.3);
+  opacity: 0.8;
+}
+
+.cx-tg-desktop-menuitem[data-ai="true"] .cx-tg-desktop-menuitem-pill {
+  color: var(--cx-page-accent, #5e72d8);
+  border-color: rgba(94, 114, 216, 0.5);
+  background: rgba(94, 114, 216, 0.12);
+  opacity: 1;
+}

@@ -1,0 +1,26 @@
+schema: spec-driven
+
+context: |
+  Language: zh-CN
+  All artifacts must be written in zh-CN.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Project: 更好的文本生成（better-text-generator, manifestVersion: 2）
+  Modules:
+  - shared/: 跨端纯 ESM 契约、流式分段缓冲器、RPC 参数清洗与双语文案（禁止 Node 依赖与动态 import）
+  - backend/: 单实例 Node 后端（provider 凭据 0600 隔离存储、SSE 流式调用、Git 只读检查、CodexHost 通道桥接、单会话标题偏好持久化）
+  - page/: Desktop & Web 跨端独立管理页（--cx-page-* 主题变量，严格 CSP）
+  - widget/: Desktop & Web 主窗口挂件（根层 pointer-events: none，支持输入框工具栏停靠按钮与快捷抽屉）
+  - web/: CH Web 宿主注入（活动会话同步、会话行前按键、会话「更多」菜单、Git 提交框按键）
+  - desktop/: Codex Desktop 宿主注入（经典脚本 define({ activate })，会话行前按键、会话「更多」菜单）
+
+  Hard constraints:
+  - 所有 api.backend.invoke 参数必须经过严格 JSON 清洗（禁止 undefined、NaN、Infinity），避免 Host Zod jsonValueSchema 拒绝。
+  - API 密钥仅存于 ctx.dataDir/provider-credentials.json（0600），绝不写入 settings.json 或回传前端。
+  - 挂件及宿主注入须支持完整清理（api.signal / disposer）与一键隐藏开关。
+
+rules:
+  proposal:
+    - 明确列出本轮变更范围与不做的边界
+  tasks:
+    - 按模块拆分可执行清单，并包含测试与打包验证项

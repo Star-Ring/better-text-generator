@@ -1,0 +1,1112 @@
+/* 文本生成器跨端独立管理页样式（严格基于宿主 --cx-page-* 主题变量，兼容浅/深色与 Shadow DOM） */
+
+:host,
+.tg-root {
+  --tg-bg: var(--cx-page-bg, #1b1d24);
+  --tg-surface: var(--cx-page-surface, #242731);
+  --tg-surface-2: color-mix(in srgb, var(--tg-surface) 84%, var(--tg-text) 5%);
+  --tg-surface-hover: color-mix(in srgb, var(--tg-surface) 88%, var(--tg-text) 9%);
+  --tg-text: var(--cx-page-text, #edf0f7);
+  --tg-muted: var(--cx-page-text-muted, #949bb0);
+  --tg-border: var(--cx-page-border, rgba(255, 255, 255, 0.1));
+  --tg-border-strong: color-mix(in srgb, var(--tg-border) 60%, var(--tg-text) 18%);
+  --tg-accent: var(--cx-page-accent, #5e72d8);
+  --tg-accent-soft: color-mix(in srgb, var(--tg-accent) 16%, transparent);
+  --tg-danger: var(--cx-page-danger, #e55353);
+  --tg-danger-soft: color-mix(in srgb, var(--tg-danger) 14%, transparent);
+  --tg-success: #2ea86e;
+  --tg-success-soft: color-mix(in srgb, #2ea86e 15%, transparent);
+  --tg-radius: var(--cx-page-radius, 12px);
+  --tg-font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --tg-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  box-sizing: border-box;
+  font-family: var(--tg-font);
+  color: var(--tg-text);
+  background: var(--tg-bg);
+  min-height: 100%;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tg-root *,
+.tg-root *::before,
+.tg-root *::after {
+  box-sizing: border-box;
+}
+
+.tg-shell {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 18px 24px 44px;
+}
+
+/* 顶栏 */
+.tg-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.tg-title-block h1 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--tg-text);
+}
+
+.tg-title-block p {
+  margin: 5px 0 0;
+  font-size: 13px;
+  color: var(--tg-muted);
+  max-width: 580px;
+}
+
+.tg-header-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tg-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+  color: var(--tg-muted);
+}
+
+.tg-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tg-muted);
+}
+
+.tg-status-pill[data-online="true"] .tg-status-dot {
+  background: var(--tg-success);
+  box-shadow: 0 0 0 3px var(--tg-success-soft);
+}
+
+/* 主视图切换条 */
+.tg-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: calc(var(--tg-radius) - 2px);
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border);
+  margin-bottom: 18px;
+}
+
+.tg-tab {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--tg-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  padding: 7px 14px;
+  border-radius: calc(var(--tg-radius) - 5px);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.tg-tab:hover {
+  color: var(--tg-text);
+}
+
+.tg-tab[aria-selected="true"] {
+  background: var(--tg-accent-soft);
+  color: var(--tg-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tg-accent) 40%, transparent);
+}
+
+/* 分区标题 */
+.tg-section {
+  margin-bottom: 22px;
+}
+
+.tg-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.tg-section-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--tg-text);
+}
+
+.tg-section-sub {
+  margin: 2px 0 0;
+  font-size: 12.5px;
+  color: var(--tg-muted);
+}
+
+/* 通用按钮 */
+.tg-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 9px;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface-2);
+  color: var(--tg-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 520;
+  padding: 7px 13px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  white-space: nowrap;
+}
+
+.tg-btn:hover:not(:disabled) {
+  background: var(--tg-surface-hover);
+  border-color: var(--tg-border-strong);
+}
+
+.tg-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.tg-btn-primary {
+  background: var(--tg-accent);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.tg-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tg-accent) 88%, #ffffff 12%);
+  border-color: transparent;
+}
+
+.tg-btn-danger {
+  color: var(--tg-danger);
+  border-color: color-mix(in srgb, var(--tg-danger) 35%, var(--tg-border));
+  background: var(--tg-danger-soft);
+}
+
+.tg-btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--tg-muted);
+  padding: 5px 8px;
+}
+
+.tg-btn-ghost:hover:not(:disabled) {
+  background: var(--tg-surface-hover);
+  color: var(--tg-text);
+  border-color: transparent;
+}
+
+.tg-icon-btn {
+  appearance: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tg-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.tg-icon-btn:hover {
+  background: var(--tg-surface-hover);
+  color: var(--tg-text);
+}
+
+/* 提供方卡片列表（对齐截图 1） */
+.tg-provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tg-provider-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 16px;
+  border-radius: var(--tg-radius);
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.tg-provider-card:hover {
+  border-color: var(--tg-border-strong);
+}
+
+.tg-provider-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.tg-provider-avatar {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--tg-surface-2);
+  border: 1px solid var(--tg-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tg-text);
+  flex-shrink: 0;
+  letter-spacing: -0.02em;
+}
+
+.tg-provider-avatar[data-builtin="true"] {
+  background: var(--tg-accent-soft);
+  border-color: color-mix(in srgb, var(--tg-accent) 40%, transparent);
+  color: var(--tg-accent);
+}
+
+.tg-provider-proto {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--tg-bg);
+  border: 1px solid var(--tg-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--tg-muted);
+}
+
+.tg-provider-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.tg-provider-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tg-provider-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--tg-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface-2);
+  color: var(--tg-muted);
+}
+
+.tg-badge-ok {
+  color: var(--tg-success);
+  border-color: color-mix(in srgb, var(--tg-success) 35%, transparent);
+  background: var(--tg-success-soft);
+}
+
+.tg-badge-err {
+  color: var(--tg-danger);
+  border-color: color-mix(in srgb, var(--tg-danger) 35%, transparent);
+  background: var(--tg-danger-soft);
+}
+
+.tg-badge-accent {
+  color: var(--tg-accent);
+  border-color: color-mix(in srgb, var(--tg-accent) 40%, transparent);
+  background: var(--tg-accent-soft);
+}
+
+.tg-badge-beta {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  padding: 1px 6px;
+  color: #d97706;
+  border-color: rgba(217, 119, 6, 0.38);
+  background: rgba(217, 119, 6, 0.14);
+}
+
+.tg-beta-subpanel {
+  border-top: 1px solid var(--tg-border);
+  background: color-mix(in srgb, var(--tg-bg) 38%, var(--tg-surface));
+  padding-left: 16px;
+}
+
+.tg-beta-subpanel .tg-row {
+  padding-left: 14px;
+  border-left: 2px solid color-mix(in srgb, var(--tg-accent) 34%, var(--tg-border));
+}
+
+.tg-provider-sub {
+  margin-top: 2px;
+  font-size: 12.5px;
+  color: var(--tg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-provider-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* 开关 Switch */
+.tg-switch {
+  position: relative;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--tg-border);
+  background: color-mix(in srgb, var(--tg-muted) 26%, var(--tg-bg));
+  cursor: pointer;
+  padding: 0;
+  transition: background 150ms ease, border-color 150ms ease;
+  flex-shrink: 0;
+}
+
+.tg-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: transform 150ms ease;
+}
+
+.tg-switch[aria-checked="true"] {
+  background: var(--tg-accent);
+  border-color: transparent;
+}
+
+.tg-switch[aria-checked="true"]::after {
+  transform: translateX(18px);
+}
+
+/* 三点菜单浮层 */
+.tg-menu-wrap {
+  position: relative;
+}
+
+.tg-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  min-width: 170px;
+  padding: 5px;
+  border-radius: 10px;
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tg-menu-item {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--tg-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.tg-menu-item:hover {
+  background: var(--tg-surface-hover);
+}
+
+.tg-menu-item[data-danger="true"] {
+  color: var(--tg-danger);
+}
+
+/* 空态 */
+.tg-empty-card {
+  padding: 20px;
+  border-radius: var(--tg-radius);
+  border: 1px dashed var(--tg-border-strong);
+  background: color-mix(in srgb, var(--tg-surface) 55%, transparent);
+  text-align: center;
+}
+
+.tg-empty-card h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.tg-empty-card p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--tg-muted);
+}
+
+/* 文本生成设置卡片（对齐截图 4） */
+.tg-card {
+  border-radius: var(--tg-radius);
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border);
+  overflow: visible;
+}
+
+.tg-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 18px;
+}
+
+.tg-row + .tg-row {
+  border-top: 1px solid var(--tg-border);
+}
+
+.tg-row-column {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.tg-row-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.tg-row-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--tg-text);
+}
+
+.tg-row-desc {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--tg-muted);
+  line-height: 1.5;
+}
+
+.tg-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+/* 模型选择胶囊（对齐截图 3 与截图 4） */
+.tg-model-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--tg-border-strong);
+  background: var(--tg-surface-2);
+  color: var(--tg-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 520;
+  cursor: pointer;
+  max-width: 310px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.tg-model-pill:hover {
+  background: var(--tg-surface-hover);
+  border-color: var(--tg-accent);
+}
+
+.tg-model-pill-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--tg-accent-soft);
+  color: var(--tg-accent);
+  flex-shrink: 0;
+}
+
+.tg-model-pill-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-model-pill-unavail {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 550;
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border);
+  color: var(--tg-muted);
+  flex-shrink: 0;
+}
+
+/* 表单控件 */
+.tg-input,
+.tg-select,
+.tg-textarea {
+  width: 100%;
+  font: inherit;
+  font-size: 13px;
+  color: var(--tg-text);
+  background: color-mix(in srgb, var(--tg-bg) 70%, var(--tg-surface));
+  border: 1px solid var(--tg-border-strong);
+  border-radius: 9px;
+  padding: 9px 12px;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.tg-select-inline {
+  width: auto;
+  min-width: 170px;
+  padding: 7px 11px;
+}
+
+.tg-input:focus,
+.tg-select:focus,
+.tg-textarea:focus {
+  border-color: var(--tg-accent);
+  box-shadow: 0 0 0 3px var(--tg-accent-soft);
+}
+
+.tg-textarea {
+  min-height: 76px;
+  resize: vertical;
+  line-height: 1.55;
+}
+
+/* 高级折叠区 */
+.tg-disclosure-btn {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border: none;
+  border-top: 1px solid var(--tg-border);
+  background: transparent;
+  color: var(--tg-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tg-disclosure-btn:hover {
+  color: var(--tg-text);
+  background: color-mix(in srgb, var(--tg-surface-hover) 50%, transparent);
+}
+
+.tg-disclosure-chevron {
+  display: inline-block;
+  transition: transform 140ms ease;
+}
+
+.tg-disclosure-btn[aria-expanded="true"] .tg-disclosure-chevron {
+  transform: rotate(90deg);
+}
+
+.tg-advanced-body {
+  border-top: 1px solid var(--tg-border);
+  background: color-mix(in srgb, var(--tg-bg) 35%, var(--tg-surface));
+}
+
+.tg-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.tg-field label {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--tg-text);
+  margin-bottom: 6px;
+}
+
+/* 弹窗（两步向导：连接 / 使用，对齐截图 2 与截图 3） */
+.tg-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(8, 10, 16, 0.62);
+  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 60;
+}
+
+.tg-modal {
+  width: 100%;
+  max-width: 560px;
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  border-radius: calc(var(--tg-radius) + 4px);
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border-strong);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+
+.tg-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 22px 14px;
+}
+
+.tg-modal-head h2 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+}
+
+.tg-modal-desc {
+  margin: 6px 0 0;
+  font-size: 13px;
+  color: var(--tg-muted);
+  line-height: 1.5;
+}
+
+.tg-stepper {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin: 0 22px 18px;
+  padding: 5px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--tg-bg) 60%, var(--tg-surface));
+  border: 1px solid var(--tg-border);
+}
+
+.tg-step {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--tg-muted);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+}
+
+.tg-step[data-active="true"] {
+  background: var(--tg-surface-2);
+  border-color: var(--tg-border-strong);
+  color: var(--tg-text);
+}
+
+.tg-step-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 650;
+  background: color-mix(in srgb, var(--tg-muted) 20%, transparent);
+  color: var(--tg-muted);
+}
+
+.tg-step[data-active="true"] .tg-step-num {
+  background: var(--tg-accent-soft);
+  color: var(--tg-accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tg-accent) 45%, transparent);
+}
+
+.tg-step[data-done="true"] .tg-step-num {
+  background: var(--tg-accent);
+  color: #ffffff;
+}
+
+.tg-modal-body {
+  padding: 0 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 15px;
+}
+
+.tg-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 22px;
+  border-top: 1px solid var(--tg-border);
+  background: color-mix(in srgb, var(--tg-bg) 30%, var(--tg-surface));
+}
+
+.tg-modal-foot-end {
+  justify-content: flex-end;
+}
+
+.tg-banner {
+  padding: 11px 13px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface-2);
+  color: var(--tg-text);
+}
+
+.tg-banner-ok {
+  border-color: color-mix(in srgb, var(--tg-success) 35%, transparent);
+  background: var(--tg-success-soft);
+}
+
+.tg-banner-err {
+  border-color: color-mix(in srgb, var(--tg-danger) 40%, transparent);
+  background: var(--tg-danger-soft);
+  color: var(--tg-danger);
+}
+
+.tg-slot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.tg-slot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+}
+
+.tg-slot-label {
+  font-size: 13.5px;
+  font-weight: 520;
+  color: var(--tg-text);
+}
+
+.tg-slot-sub {
+  font-size: 12px;
+  color: var(--tg-muted);
+  margin-top: 2px;
+}
+
+.tg-segmented {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--tg-bg) 70%, var(--tg-surface));
+  border: 1px solid var(--tg-border);
+}
+
+.tg-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--tg-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  padding: 5px 11px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tg-seg-btn[aria-pressed="true"] {
+  background: var(--tg-surface-2);
+  color: var(--tg-text);
+  box-shadow: inset 0 0 0 1px var(--tg-border-strong);
+}
+
+/* 模型选择器弹窗 */
+.tg-picker-modal {
+  max-width: 460px;
+}
+
+.tg-picker-list {
+  max-height: 330px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 2px;
+}
+
+.tg-picker-group-label {
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--tg-muted);
+  padding: 8px 6px 4px;
+}
+
+.tg-picker-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tg-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tg-picker-item:hover {
+  background: var(--tg-surface-hover);
+}
+
+.tg-picker-item[data-selected="true"] {
+  background: var(--tg-accent-soft);
+  border-color: color-mix(in srgb, var(--tg-accent) 45%, transparent);
+}
+
+.tg-picker-item-sub {
+  font-size: 11.5px;
+  color: var(--tg-muted);
+}
+
+/* 工作台 */
+.tg-workbench-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.tg-mode-chip {
+  appearance: none;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface);
+  color: var(--tg-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 560;
+  padding: 7px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 130ms ease;
+}
+
+.tg-mode-chip:hover {
+  color: var(--tg-text);
+  border-color: var(--tg-border-strong);
+}
+
+.tg-mode-chip[aria-pressed="true"] {
+  background: var(--tg-accent-soft);
+  border-color: color-mix(in srgb, var(--tg-accent) 50%, transparent);
+  color: var(--tg-text);
+}
+
+.tg-wb-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+}
+
+.tg-wb-panel {
+  padding: 18px;
+  border-radius: var(--tg-radius);
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border);
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.tg-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tg-inline-row > .tg-input,
+.tg-inline-row > .tg-select {
+  flex: 1;
+  min-width: 180px;
+}
+
+.tg-output-box {
+  min-height: 126px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--tg-border);
+  background: color-mix(in srgb, var(--tg-bg) 75%, var(--tg-surface));
+  font-size: 13.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--tg-font);
+}
+
+.tg-output-box[data-empty="true"] {
+  color: var(--tg-muted);
+}
+
+.tg-stream-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--tg-accent);
+}
+
+.tg-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tg-accent);
+  animation: tgPulse 1.1s infinite ease-in-out;
+}
+
+@keyframes tgPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+
+.tg-preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tg-preset-btn {
+  appearance: none;
+  border: 1px solid var(--tg-border);
+  background: var(--tg-surface-2);
+  color: var(--tg-muted);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.tg-preset-btn:hover {
+  color: var(--tg-text);
+  border-color: var(--tg-border-strong);
+}
+
+/* 底部居中 Toast（避免与右下角悬浮挂件重叠） */
+.tg-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 90;
+  max-width: 380px;
+  padding: 9px 16px;
+  border-radius: 999px;
+  background: var(--tg-surface);
+  border: 1px solid var(--tg-border-strong);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+  font-size: 13px;
+  color: var(--tg-text);
+}
+
+.tg-toast[data-kind="error"] {
+  border-color: color-mix(in srgb, var(--tg-danger) 50%, transparent);
+  color: var(--tg-danger);
+}
+
+@media (max-width: 680px) {
+  .tg-shell {
+    padding: 16px 14px 44px;
+  }
+  .tg-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .tg-row-actions {
+    justify-content: flex-start;
+  }
+  .tg-grid-3 {
+    grid-template-columns: 1fr;
+  }
+}

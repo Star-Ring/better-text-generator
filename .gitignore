@@ -1,0 +1,12 @@
+.DS_Store
+*.zip
+*.log
+.env
+.env.*
+node_modules/
+provider-credentials.json
+settings.json
+session-title-prefs.json
+generator-config.json
+providers.json
+openspec/changes/
