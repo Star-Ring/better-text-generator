@@ -7,7 +7,7 @@ export const EXTENSION_ID = "better-text-generator";
 export const CODEXHOST_PROVIDER_ID = "codexhost";
 export const CODEXHOST_AUTO_TITLE_MODEL_ID = "auto-title";
 
-export const PROVIDER_PROTOCOLS = Object.freeze(["openai-chat", "anthropic"]);
+export const PROVIDER_PROTOCOLS = Object.freeze(["openai-chat", "anthropic", "gemini"]);
 export const REASONING_EFFORTS = Object.freeze(["off", "minimal", "low", "medium", "high", "max"]);
 export const STREAM_MODES = Object.freeze(["paragraph", "token", "complete"]);
 export const COMMIT_STYLES = Object.freeze(["conventional", "zh-concise", "en-concise"]);
@@ -181,7 +181,7 @@ export function normalizeSettings(raw) {
 }
 
 /**
- * 规范化单个会话的标题控制偏好（含 AI 标题与原生原标题快照，便于一键互切）
+ * 规范化单个会话的标题控制偏好（含 AI 标题、原生原标题与人工锁定标题快照）
  */
 export function normalizeSessionPref(raw) {
   const src = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
@@ -192,6 +192,7 @@ export function normalizeSessionPref(raw) {
     hidden: Boolean(src.hidden),
     nativeTitle: typeof src.nativeTitle === "string" ? src.nativeTitle.trim().slice(0, 120) : "",
     aiTitle: typeof src.aiTitle === "string" ? src.aiTitle.trim().slice(0, 120) : "",
+    manualTitle: typeof src.manualTitle === "string" ? src.manualTitle.trim().slice(0, 120) : "",
     updatedAt:
       typeof src.updatedAt === "number" && Number.isFinite(src.updatedAt)
         ? src.updatedAt
@@ -200,23 +201,196 @@ export function normalizeSessionPref(raw) {
 }
 
 /**
- * 结合全局设置与单会话覆盖记录，计算该会话生效的标题策略与行前按键可见性
+ * 解析 HTTP(S) URL 的规范化 Origin（协议、域名与生效端口），用于检测凭据复用安全边界
  */
-export function resolveSessionTitlePolicy(settings, pref) {
+export function parseNormalizedOrigin(rawUrl) {
+  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//iu.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!parsed.hostname) return null;
+  const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+  return {
+    protocol: parsed.protocol,
+    hostname: parsed.hostname.toLowerCase(),
+    port,
+  };
+}
+
+/**
+ * 判断两个基础 URL 的 Origin（协议、主机或端口）是否发生变化
+ */
+export function hasUrlOriginChanged(oldUrl, newUrl) {
+  const prev = parseNormalizedOrigin(oldUrl);
+  const next = parseNormalizedOrigin(newUrl);
+  if (!prev || !next) return false;
+  return (
+    prev.protocol !== next.protocol ||
+    prev.hostname !== next.hostname ||
+    prev.port !== next.port
+  );
+}
+
+const AUTO_REPLACEABLE_TITLE_SOURCES = new Set([
+  "prompt-fallback",
+  "native-auto",
+  "auto-generated",
+]);
+
+/**
+ * 判断标题来源是否属于可由自动标题安全替换的自动/兜底来源
+ */
+export function isAutoReplaceableTitleSource(source) {
+  const clean = typeof source === "string" ? source.trim() : "";
+  return Boolean(clean && AUTO_REPLACEABLE_TITLE_SOURCES.has(clean));
+}
+
+function firstPromptFallbackTitle(prompt) {
+  const normalized = String(prompt ?? "").replace(/\s+/gu, " ").trim();
+  if (!normalized) return "";
+  const chars = Array.from(normalized);
+  return chars.length > 60 ? `${chars.slice(0, 60).join("")}…` : chars.join("");
+}
+
+/**
+ * 判断某个会话标题是否仍属于“未命名、新建默认名或首句硬截断兜底标题”
+ */
+export function needsAutoTitle(title, preview = "") {
+  const t = typeof title === "string" ? title.trim() : "";
+  if (!t) return true;
+  if (/^(?:untitled|new\s+chat|new\s+session|新建对话|新会话|未命名)/iu.test(t)) return true;
+  // CodexHost 首句兜底标题常见特征：长度接近 60 且以省略号结尾，或直接等同于首句预览前缀
+  if (t.length >= 48 && (t.endsWith("…") || t.endsWith("..."))) return true;
+  const p = typeof preview === "string" ? preview.replace(/\s+/gu, " ").trim() : "";
+  if (p && t.length >= 24 && p.startsWith(t.replace(/[….]$/u, ""))) return true;
+  return false;
+}
+
+/**
+ * 判断首轮会话当前标题是否仍为空、默认占位、首句兜底或自动生成的原生标题（可安全由 auto-first 替换）
+ * 任何明确标记为手动或无法识别为默认/兜底的自定义标题均返回 false，防止误覆盖
+ */
+export function isTitleDefaultOrFallback(title, options = {}) {
+  const source = typeof options?.titleSource === "string" ? options.titleSource.trim() : "";
+  if (source === "user" || source === "manual") return false;
+  if (isAutoReplaceableTitleSource(source)) return true;
+  const cleanTitle = typeof title === "string" ? title.trim() : "";
+  const candidates = [options?.firstUserMessage, options?.preview].filter(
+    (item) => typeof item === "string" && item.trim().length > 0,
+  );
+  if (!cleanTitle) return true;
+  if (candidates.some((item) => needsAutoTitle(cleanTitle, item))) return true;
+  if (needsAutoTitle(cleanTitle)) return true;
+  for (const item of candidates) {
+    const normalized = item.replace(/\s+/gu, " ").trim();
+    if (!normalized) continue;
+    const fallback = firstPromptFallbackTitle(normalized);
+    if (cleanTitle === normalized || (fallback && cleanTitle === fallback)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * 推导会话当前标题的真实来源，用于侧栏视觉区分（AI 生成 / 人工设置 / 原生或历史）与防误覆盖
+ * - "manual": 确认由用户人工设置（锁定保护，隐藏行内一键覆盖按钮）
+ * - "ai": 确认由更好的文本生成器 AI 生成且当前标题未偏离
+ * - "native": 原生自动生成、首句兜底或显式切回原生标题
+ * - "unknown": 历史未记录来源的旧会话
+ */
+export function resolveSessionTitleOrigin(pref, options = {}) {
+  const p = normalizeSessionPref(pref);
+  const source = typeof options?.titleSource === "string" ? options.titleSource.trim() : "";
+  const title = typeof options?.currentTitle === "string" ? options.currentTitle.trim() : "";
+
+  const matchesManual = Boolean(p.manualTitle && (!title || title === p.manualTitle));
+  const matchesAi = Boolean(p.aiTitle && (!title || title === p.aiTitle));
+  const matchesNative = Boolean(p.nativeTitle && (!title || title === p.nativeTitle));
+
+  if (matchesManual) return "manual";
+
+  if (source === "ai-generated") {
+    if (p.aiTitle && title && title !== p.aiTitle) return "manual";
+    return "ai";
+  }
+
+  // 兼容旧版本写回 AI 标题后保留下来的已有 AI 会话
+  if (p.generatedOnce && matchesAi && p.mode !== "native") {
+    return "ai";
+  }
+
+  if (source === "user" || source === "manual") {
+    return "manual";
+  }
+
+  // 曾由 AI 命名，但当前标题已改写为既非 aiTitle 也非 nativeTitle，即视为用户手动改名
+  if (p.generatedOnce && p.aiTitle && title && !matchesAi && !matchesNative) {
+    return "manual";
+  }
+
+  if (
+    source === "native-auto" ||
+    source === "auto-generated" ||
+    source === "prompt-fallback" ||
+    (p.mode === "native" && (matchesNative || !p.aiTitle))
+  ) {
+    return "native";
+  }
+
+  if (p.generatedOnce && !p.aiTitle && p.mode !== "native") {
+    return "ai";
+  }
+
+  return "unknown";
+}
+
+/**
+ * 结合全局设置、单会话覆盖记录、当前标题来源与模型可用性，计算生效策略、行内按键与只读来源徽标
+ * - 启用 hideAfterFirstTitle 时仅在确认已 AI 生成或显式隐藏后隐藏行内按钮，原生标题不再提前隐藏
+ * - 人工锁定标题（titleOrigin === "manual"）始终隐藏行内一键覆盖按钮并展示琥珀色只读徽标
+ */
+export function resolveSessionTitlePolicy(settings, pref, options = {}) {
   const s = normalizeSettings(settings);
   const p = normalizeSessionPref(pref);
+  const targetAvailable = options?.targetAvailable !== false;
+  const titleOrigin = resolveSessionTitleOrigin(p, {
+    titleSource: options?.titleSource,
+    currentTitle: options?.currentTitle,
+  });
 
   let effectiveMode = s.titleGenerationMode;
   if (p.mode === "native") effectiveMode = "native";
   else if (p.mode === "ai") effectiveMode = s.titleGenerationMode === "auto-first" ? "auto-first" : "manual";
 
   const aiEnabled = effectiveMode !== "native";
-  const hiddenByFirstGen = s.hideAfterFirstTitle && (p.generatedOnce || p.hidden);
-  const showRowButton = Boolean(s.showInlineControls && aiEnabled && !hiddenByFirstGen);
+  const isManualProtected = titleOrigin === "manual";
+  const hiddenByFirstGen =
+    s.hideAfterFirstTitle && (titleOrigin === "ai" || p.generatedOnce || p.hidden);
+  const showRowButton = Boolean(
+    s.showInlineControls && aiEnabled && targetAvailable && !isManualProtected && !hiddenByFirstGen,
+  );
+  const rowBadge = !s.showInlineControls
+    ? null
+    : isManualProtected
+      ? "manual"
+      : titleOrigin === "ai" && !showRowButton
+        ? "ai"
+        : null;
 
   return {
     effectiveMode,
     aiEnabled,
+    targetAvailable,
+    titleOrigin,
+    isManualProtected,
+    rowBadge,
     generatedOnce: p.generatedOnce,
     hidden: p.hidden,
     overrideMode: p.mode,
@@ -292,26 +466,51 @@ export function providerMonogram(name, baseUrl = "") {
 }
 
 /**
- * 检查指定模型指向在当前已启用提供方与 CodexHost 模型中是否可用
+ * 校验模型指向与目标任务槽位的兼容性（内置轻量标题模型仅限 title 槽位）
  */
-export function evaluateTargetAvailability(target, providers, codexHostState) {
-  if (!target) {
-    return { available: false, reason: "unset", providerName: "", label: "" };
+export function isTargetCompatibleWithSlot(target, slot) {
+  if (!target) return { compatible: true, reason: "" };
+  if (
+    target.providerId === CODEXHOST_PROVIDER_ID &&
+    target.modelId === CODEXHOST_AUTO_TITLE_MODEL_ID &&
+    slot &&
+    slot !== "title"
+  ) {
+    return {
+      compatible: false,
+      reason:
+        "「CodexHost 内置轻量标题模型」仅支持会话标题槽位；提交信息、PR、分支名与语音整理请选择具体模型或自定义 API。",
+    };
   }
+  return { compatible: true, reason: "" };
+}
+
+/**
+ * 检查指定模型指向在当前已启用提供方与 CodexHost 模型中是否可用（可选带入槽位做兼容性校验）
+ */
+export function evaluateTargetAvailability(target, providers, codexHostState, slot = "") {
+  if (!target) {
+    return { available: false, reason: "unset", incompatibleReason: "", providerName: "", label: "" };
+  }
+  const compat = isTargetCompatibleWithSlot(target, slot);
   if (target.providerId === CODEXHOST_PROVIDER_ID) {
     const models = Array.isArray(codexHostState?.models) ? codexHostState.models : [];
     const found = models.find((m) => m.id === target.modelId);
     const enabled = codexHostState?.enabled !== false;
     const connected = Boolean(codexHostState?.connected);
+    const baseAvailable = Boolean(enabled && connected && found);
     return {
-      available: Boolean(enabled && connected && found),
-      reason: !enabled
-        ? "disabled"
-        : !connected
-          ? "offline"
-          : found
-            ? "ok"
-            : "missing",
+      available: Boolean(baseAvailable && compat.compatible),
+      reason: !compat.compatible
+        ? "incompatible"
+        : !enabled
+          ? "disabled"
+          : !connected
+            ? "offline"
+            : found
+              ? "ok"
+              : "missing",
+      incompatibleReason: compat.compatible ? "" : compat.reason,
       providerName: "CodexHost",
       label: found?.label || target.displayLabel || target.modelId,
       shortBadge: "CH",
@@ -322,6 +521,7 @@ export function evaluateTargetAvailability(target, providers, codexHostState) {
     return {
       available: false,
       reason: "removed",
+      incompatibleReason: "",
       providerName: "",
       label: target.displayLabel || target.modelId,
       shortBadge: "AI",
@@ -332,20 +532,52 @@ export function evaluateTargetAvailability(target, providers, codexHostState) {
     ...(Array.isArray(provider.manualModels) ? provider.manualModels : []),
   ];
   const exists = allModels.length === 0 || allModels.includes(target.modelId);
-  const available = Boolean(provider.enabled && provider.lastStatus !== "error" && exists);
+  const available = Boolean(
+    compat.compatible && provider.enabled && provider.lastStatus !== "error" && exists,
+  );
   return {
     available,
-    reason: !provider.enabled
-      ? "disabled"
-      : provider.lastStatus === "error"
-        ? "error"
-        : exists
-          ? "ok"
-          : "missing",
+    reason: !compat.compatible
+      ? "incompatible"
+      : !provider.enabled
+        ? "disabled"
+        : provider.lastStatus === "error"
+          ? "error"
+          : exists
+            ? "ok"
+            : "missing",
+    incompatibleReason: compat.compatible ? "" : compat.reason,
     providerName: provider.name || formatEndpointSubtitle(provider.baseUrl),
     label: target.displayLabel || target.modelId,
     shortBadge: providerMonogram(provider.name, provider.baseUrl),
   };
+}
+
+/**
+ * 汇总全部任务槽位（title / vcs / voice）的显式指向、继承指向与兼容性状态
+ */
+export function evaluateSlotStatuses(settings, providers, codexHostState) {
+  const s = normalizeSettings(settings);
+  const chState = {
+    ...(codexHostState || {}),
+    enabled: s.codexHostEnabled,
+  };
+  const out = {};
+  for (const slot of TASK_SLOTS) {
+    const explicitTarget = s.routing[slot] || null;
+    const effectiveTarget = resolveEffectiveTarget(s.routing, slot);
+    const status = evaluateTargetAvailability(effectiveTarget, providers, chState, slot);
+    out[slot] = {
+      slot,
+      explicitTarget,
+      effectiveTarget,
+      ready: status.available,
+      available: status.available,
+      reason: status.reason,
+      ...(status.incompatibleReason ? { incompatibleReason: status.incompatibleReason } : {}),
+    };
+  }
+  return out;
 }
 
 /**

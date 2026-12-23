@@ -1,14 +1,60 @@
-/* Codex Desktop 宿主内联按键与会话菜单样式（零槽位冲突） */
+/* Codex Desktop 宿主内联按键、来源徽标与会话菜单样式（零槽位冲突，绝不叠盖智能体图标） */
+
+:root {
+  --cx-tg-desktop-ai-color: #7c5cff;
+  --cx-tg-desktop-manual-color: #c27803;
+}
+
+:is(body[data-ds-dark-theme], html.dark, [data-color-scheme="dark"]) {
+  --cx-tg-desktop-ai-color: #a78bfa;
+  --cx-tg-desktop-manual-color: #e0ae58;
+}
+
+.cx-tg-desktop-row-anchor {
+  position: relative;
+}
+
+/* 左侧留白槽落位（顶层缩进行） */
+.cx-tg-desktop-row-btn[data-placement="gutter"],
+.cx-tg-desktop-row-badge[data-placement="gutter"] {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  inset-inline-start: -22px;
+  z-index: 2;
+}
+
+/* 无左侧缩进槽（置顶/平铺/子会话行）：走 trailing 行尾落位，彻底禁止叠盖图标 */
+.cx-tg-desktop-row-btn[data-placement="trailing"] {
+  position: static;
+  transform: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+  opacity: 0.72;
+}
+
+.cx-tg-desktop-row-btn[data-placement="trailing"][data-in-actions="false"] {
+  margin-inline-start: auto;
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+:is([role="treeitem"], .cx-tg-desktop-row-anchor):is(:hover, :focus-within)
+  .cx-tg-desktop-row-btn[data-placement="trailing"][data-in-actions="false"],
+.cx-tg-desktop-row-btn[data-placement="trailing"][data-in-actions="false"][data-busy="true"] {
+  opacity: 1;
+}
 
 .cx-tg-desktop-row-btn {
   appearance: none;
   border: none;
   background: transparent;
   color: currentColor;
-  opacity: 0.56;
+  opacity: 0.46;
   width: 18px;
   height: 18px;
-  margin-right: 4px;
+  margin: 0;
   padding: 0;
   border-radius: 5px;
   display: inline-flex;
@@ -16,17 +62,74 @@
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
-  transition: opacity 120ms ease, background 120ms ease;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
 }
 
-.cx-tg-desktop-row-btn:hover {
+.cx-tg-desktop-row-btn[data-origin="ai"] {
+  color: var(--cx-tg-desktop-ai-color);
+  opacity: 0.85;
+}
+
+.cx-tg-desktop-row-btn:hover,
+.cx-tg-desktop-row-btn:focus-visible {
   opacity: 1;
-  background: rgba(94, 114, 216, 0.16);
+  color: var(--cx-tg-desktop-ai-color);
+  background: color-mix(in srgb, var(--cx-tg-desktop-ai-color) 16%, transparent);
 }
 
 .cx-tg-desktop-row-btn[data-busy="true"] {
   opacity: 1;
+  color: var(--cx-tg-desktop-ai-color);
   cursor: progress;
+}
+
+.cx-tg-desktop-row-btn[data-busy="true"] svg {
+  animation: cxTgDesktopSpin 1s linear infinite;
+}
+
+/* 只读标题来源徽标：紫色 ✦ = AI 生成；琥珀色 ✎ = 人工设置 */
+.cx-tg-desktop-row-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: default;
+  user-select: none;
+  transition: opacity 120ms ease;
+}
+
+.cx-tg-desktop-row-badge[data-placement="trailing"] {
+  position: static;
+  transform: none;
+  width: 16px;
+  height: 16px;
+  margin-inline: 4px 4px;
+}
+
+.cx-tg-desktop-row-badge[data-origin="ai"] {
+  color: var(--cx-tg-desktop-ai-color);
+  opacity: 0.84;
+}
+
+.cx-tg-desktop-row-badge[data-origin="manual"] {
+  color: var(--cx-tg-desktop-manual-color);
+  opacity: 0.84;
+}
+
+[role="treeitem"]:hover .cx-tg-desktop-row-badge {
+  opacity: 1;
+}
+
+@keyframes cxTgDesktopSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .cx-tg-desktop-menu-group {

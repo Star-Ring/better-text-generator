@@ -11,11 +11,14 @@ import {
   CODEXHOST_PROVIDER_ID,
   GENERATION_TASKS,
   createCodedError,
+  evaluateSlotStatuses,
+  evaluateTargetAvailability,
+  isTargetCompatibleWithSlot,
   normalizeSettings,
   resolveEffectiveTarget,
-  resolveSessionTitlePolicy,
   slotForTask,
 } from "../shared/contract.mjs";
+import { AutoTitleWatcher } from "./auto-title.mjs";
 import { createCodexHostBridge } from "./codexhost-bridge.mjs";
 import { inspectGitRepository } from "./git.mjs";
 import { buildGenerationPrompts, sanitizeGeneratedTitle } from "./prompts.mjs";
@@ -36,7 +39,6 @@ import {
 
 const MAX_JOBS = 40;
 const JOB_TTL_MS = 10 * 60_000;
-const AUTO_TITLE_INTERVAL_MS = 3_000;
 
 /**
  * 严格对应 manifest.json 中 settingsSchema 声明的标量键，
@@ -94,17 +96,11 @@ export function cleanJson(value) {
 }
 
 /**
- * 判断某个会话标题是否属于“未命名、新建默认名或首句硬截断兜底标题”，用于自动标题补全守卫
+ * 判断错误是否属于上游 API 认证失败（401 / 403），便于及时刷新提供方状态并提示补充密钥
  */
-function needsAutoTitle(title, preview = "") {
-  const t = typeof title === "string" ? title.trim() : "";
-  if (!t) return true;
-  if (/^(?:untitled|new\s+chat|new\s+session|新建对话|新会话|未命名)/iu.test(t)) return true;
-  // CodexHost 首句兜底标题常见特征：长度接近 60 且以省略号结尾，或直接等同于首句预览前缀
-  if (t.length >= 48 && (t.endsWith("…") || t.endsWith("..."))) return true;
-  const p = typeof preview === "string" ? preview.replace(/\s+/gu, " ").trim() : "";
-  if (p && t.length >= 24 && p.startsWith(t.replace(/[….]$/u, ""))) return true;
-  return false;
+function isProviderAuthError(error) {
+  const msg = String(error?.message || "");
+  return /\bHTTP\s+(?:401|403)\b/iu.test(msg);
 }
 
 export async function activate(ctx, options = {}) {
@@ -113,12 +109,7 @@ export async function activate(ctx, options = {}) {
   const bridge = options.bridge ?? createCodexHostBridge(codexHostDataDir, fetchImpl);
 
   const jobs = new Map();
-  const autoTitledIds = new Set();
-  const knownAtBootIds = new Set();
-  let bootSeeded = false;
   let disposed = false;
-  let autoTitleTimer = null;
-  let autoTitleRunning = false;
   let cachedCodexHost = { connected: false, harnesses: [], models: [], updatedAt: 0 };
   let activeWebSession = null;
 
@@ -210,6 +201,11 @@ export async function activate(ctx, options = {}) {
       );
     }
 
+    const compat = isTargetCompatibleWithSlot(chosen, slot);
+    if (!compat.compatible) {
+      throw createCodedError("INCOMPATIBLE_SLOT", compat.reason);
+    }
+
     if (chosen.providerId === CODEXHOST_PROVIDER_ID) {
       if (!settings.codexHostEnabled) {
         throw createCodedError("PROVIDER_DISABLED", "已停用「CodexHost 当前模型」，请先开启或切换自定义 API。");
@@ -244,6 +240,67 @@ export async function activate(ctx, options = {}) {
   }
 
   /**
+   * 计算当前“会话标题”槽位的可用性状态（用于前端决定是否展示行前 ✦ 以及巡检守卫）
+   */
+  async function computeTitleTargetStatus(settings, preloadedProviders = null, preloadedCodexHost = null) {
+    const target = resolveEffectiveTarget(settings?.routing, "title");
+    if (!target) {
+      return { available: false, reason: "unset" };
+    }
+    const providers = preloadedProviders ?? (await listPublicProviders(ctx.dataDir).catch(() => []));
+    const codexHost =
+      target.providerId === CODEXHOST_PROVIDER_ID
+        ? (preloadedCodexHost ?? (await refreshCodexHostState(false)))
+        : (preloadedCodexHost ?? cachedCodexHost);
+    return evaluateTargetAvailability(
+      target,
+      providers,
+      {
+        ...codexHost,
+        enabled: settings.codexHostEnabled,
+      },
+      "title",
+    );
+  }
+
+  /**
+   * 统一注册后端 RPC 处理器：将业务异常脱敏为内联结构化错误返回，
+   * 避免宿主 host-extension-requests 将后端错误统一替换为 "Extension backend could not complete the call"
+   */
+  function registerHandler(method, handler) {
+    ctx.handle(method, async (params) => {
+      try {
+        return await handler(params);
+      } catch (error) {
+        const code = typeof error?.code === "string" && error.code ? error.code : "BACKEND_ERROR";
+        const rawMessage = error instanceof Error ? error.message : String(error || "Unknown error");
+        return cleanJson({
+          __btgError: true,
+          code,
+          message: maskSecrets(rawMessage).slice(0, 320),
+        });
+      }
+    });
+  }
+
+  /**
+   * 当自定义提供方返回 401/403 时，将其状态同步标记为连接异常并返回可直接操作的错误提示
+   */
+  async function handleCustomProviderAuthError(target, error) {
+    const secrets = target.provider?.apiKey ? [target.provider.apiKey] : [];
+    const baseMsg = maskSecrets(error?.message || String(error), secrets);
+    const friendlyMsg = target.provider?.apiKey
+      ? `API 认证失败（${baseMsg}），请前往「更好的文本生成器」检查「${target.providerName}」的 API 密钥。`
+      : `API 认证失败（${baseMsg}）：「${target.providerName}」尚未保存 API 密钥，请前往「更好的文本生成器」补充密钥后重试。`;
+    await updateProviderProbe(ctx.dataDir, target.provider.id, {
+      ok: false,
+      models: [],
+      error: friendlyMsg,
+    }).catch(() => undefined);
+    return createCodedError("AUTH_ERROR", friendlyMsg);
+  }
+
+  /**
    * 执行一次同步文本生成（供自动标题补全与一键标题生成调用）
    */
   async function runDirectGeneration({ task, input, settings, locale = "zh-CN", signal }) {
@@ -255,30 +312,38 @@ export async function activate(ctx, options = {}) {
       locale,
     });
     const timeoutMs = (settings.timeoutSeconds || 45) * 1000;
-    const text =
-      target.kind === "codexhost"
-        ? await bridge.runCodexHostGeneration({
-            modelId: target.modelId,
-            task,
-            systemPrompt,
-            userPrompt,
-            safeCwd: ctx.dataDir,
-            reasoningEffort: settings.reasoningEffort,
-            timeoutMs,
-            signal,
-          })
-        : await streamCustomProviderCompletion({
-            provider: target.provider,
-            modelId: target.modelId,
-            systemPrompt,
-            userPrompt,
-            reasoningEffort: settings.reasoningEffort,
-            temperature: settings.temperature,
-            maxTokens: settings.maxTokens,
-            timeoutMs,
-            signal,
-            fetchImpl,
-          });
+    let text;
+    try {
+      text =
+        target.kind === "codexhost"
+          ? await bridge.runCodexHostGeneration({
+              modelId: target.modelId,
+              task,
+              systemPrompt,
+              userPrompt,
+              safeCwd: ctx.dataDir,
+              reasoningEffort: settings.reasoningEffort,
+              timeoutMs,
+              signal,
+            })
+          : await streamCustomProviderCompletion({
+              provider: target.provider,
+              modelId: target.modelId,
+              systemPrompt,
+              userPrompt,
+              reasoningEffort: settings.reasoningEffort,
+              temperature: settings.temperature,
+              maxTokens: settings.maxTokens,
+              timeoutMs,
+              signal,
+              fetchImpl,
+            });
+    } catch (error) {
+      if (target.kind === "custom" && isProviderAuthError(error)) {
+        throw await handleCustomProviderAuthError(target, error);
+      }
+      throw error;
+    }
     return {
       text,
       modelLabel: target.modelLabel,
@@ -286,113 +351,27 @@ export async function activate(ctx, options = {}) {
     };
   }
 
-  /**
-   * 后台巡检：遵循全局总开关与单会话覆盖策略
-   * - 仅在启动后新出现的会话（或明显未命名/截断兜底的会话）上执行一次自定义 AI 标题补全
-   * - 写回前自动快照 nativeTitle，支持用户在「更多」菜单中一键切回原生原标题
-   */
-  async function runAutoTitleSweep() {
-    if (disposed || autoTitleRunning) return;
-    autoTitleRunning = true;
-    try {
-      const settings = await readMergedSettings();
-      const [activity, listed] = await Promise.all([
-        ctx.activity?.read?.().catch(() => null),
-        bridge.listSessionsAndWorkspaces(ctx).catch(() => ({ sessions: [] })),
-      ]);
-      const candidateMap = new Map();
-      const now = Date.now();
-      for (const item of Array.isArray(activity?.sessions) ? activity.sessions : []) {
-        if (item?.threadId) candidateMap.set(item.threadId, item);
-      }
-      for (const item of Array.isArray(listed?.sessions) ? listed.sessions : []) {
-        if (!item?.threadId || candidateMap.has(item.threadId)) continue;
-        if (item.updatedAt && now - item.updatedAt <= 15 * 60_000) {
-          candidateMap.set(item.threadId, item);
-        }
-      }
+  let autoTitleWatcher = null;
 
-      // 首次巡检记录既有会话（避免误改历史会话）；仅对原本就未命名的会话保留补全机会
-      if (!bootSeeded) {
-        bootSeeded = true;
-        for (const item of candidateMap.values()) {
-          if (item?.threadId && !needsAutoTitle(item.title, item.preview)) {
-            knownAtBootIds.add(item.threadId);
-          }
-        }
-      }
-
-      if (!settings.routing.title) return;
-      const prefs = await readSessionTitlePrefs(ctx.dataDir).catch(() => ({}));
-      const sessions = [...candidateMap.values()];
-      for (const item of sessions) {
-        if (disposed) break;
-        const threadId = item?.threadId;
-        if (!threadId || autoTitledIds.has(threadId)) continue;
-
-        const pref = prefs[threadId];
-        const policy = resolveSessionTitlePolicy(settings, pref);
-        // 仅当该会话有效模式为 auto-first 且尚未通过自定义 AI 生成过时自动补全
-        if (policy.effectiveMode !== "auto-first" || policy.generatedOnce) continue;
-
-        const isNewSinceBoot = !knownAtBootIds.has(threadId);
-        if (!isNewSinceBoot && !needsAutoTitle(item.title, item.preview)) {
-          autoTitledIds.add(threadId);
-          continue;
-        }
-        // 只对已完成首轮或已进入 idle/waiting 的会话补全，避免首条消息尚未落盘
-        if (item.state === "running") continue;
-
-        const context = await bridge.readSessionContext(threadId).catch(() => null);
-        if (!context || !context.excerpt) continue;
-        if (!isNewSinceBoot && !needsAutoTitle(context.title, item.preview || context.excerpt)) {
-          autoTitledIds.add(threadId);
-          continue;
-        }
-
-        autoTitledIds.add(threadId);
-        const generated = await runDirectGeneration({
-          task: "title",
-          input: context.excerpt,
-          settings,
-        }).catch(() => null);
-
-        const cleanTitle = sanitizeGeneratedTitle(generated?.text || "");
-        if (!cleanTitle) continue;
-
-        // 写回前再次核实用户未在生成途中手动改名
-        const latest = await bridge.readSessionContext(threadId).catch(() => null);
-        if (!latest || latest.title !== context.title) continue;
-
-        const nativeSnapshot =
-          !pref?.nativeTitle && context.title && context.title !== pref?.aiTitle
-            ? context.title
-            : "";
-
-        await bridge.renameSession(threadId, cleanTitle).catch(() => undefined);
-        await updateSessionTitlePref(ctx.dataDir, threadId, {
-          generatedOnce: true,
-          hidden: settings.hideAfterFirstTitle,
-          ...(nativeSnapshot ? { nativeTitle: nativeSnapshot } : {}),
-          aiTitle: cleanTitle,
-        }).catch(() => undefined);
-      }
-      if (autoTitledIds.size > 500) {
-        autoTitledIds.clear();
-      }
-    } finally {
-      autoTitleRunning = false;
-    }
+  async function renameSessionTracked(threadId, name) {
+    autoTitleWatcher?.recordPluginRename(threadId, name);
+    return bridge.renameSession(threadId, name);
   }
 
-  autoTitleTimer = setInterval(() => {
-    void runAutoTitleSweep();
-  }, AUTO_TITLE_INTERVAL_MS);
-  autoTitleTimer.unref?.();
+  autoTitleWatcher = new AutoTitleWatcher({
+    dataDir: ctx.dataDir,
+    bridge,
+    readSettings: readMergedSettings,
+    computeTitleTargetStatus,
+    runDirectGeneration,
+    renameSession: renameSessionTracked,
+    debounceMs: options.autoTitleDebounceMs,
+  });
+  autoTitleWatcher.start();
 
   // ---------------- RPC 处理器注册 ----------------
 
-  ctx.handle("ping", () =>
+  registerHandler("ping", () =>
     cleanJson({
       ok: true,
       extensionId: ctx.extensionId,
@@ -401,7 +380,7 @@ export async function activate(ctx, options = {}) {
     }),
   );
 
-  ctx.handle("state.load", async (params) => {
+  registerHandler("state.load", async (params) => {
     const forceRefresh = Boolean(params?.refreshCodexHost);
     const [settings, providers, codexHost, sessionPrefs] = await Promise.all([
       readMergedSettings(),
@@ -409,6 +388,8 @@ export async function activate(ctx, options = {}) {
       refreshCodexHostState(forceRefresh),
       readSessionTitlePrefs(ctx.dataDir).catch(() => ({})),
     ]);
+    const slots = evaluateSlotStatuses(settings, providers, codexHost);
+    const titleStatus = slots.title;
     return cleanJson({
       settings,
       providers,
@@ -416,33 +397,59 @@ export async function activate(ctx, options = {}) {
         ...codexHost,
         enabled: settings.codexHostEnabled,
       },
+      slots,
       sessionPrefs,
+      titleTargetAvailable: titleStatus.available,
+      titleTargetReason: titleStatus.reason,
       activeSession: activeWebSession,
     });
   });
 
-  ctx.handle("sessionPrefs.list", async () => {
-    const [settings, sessions] = await Promise.all([
+  registerHandler("sessionPrefs.list", async () => {
+    const [settings, sessions, providers] = await Promise.all([
       readMergedSettings(),
       readSessionTitlePrefs(ctx.dataDir).catch(() => ({})),
+      listPublicProviders(ctx.dataDir).catch(() => []),
     ]);
+    const titleStatus = await computeTitleTargetStatus(settings, providers);
     return cleanJson({
       settings,
       sessions,
+      titleTargetAvailable: titleStatus.available,
+      titleTargetReason: titleStatus.reason,
     });
   });
 
-  ctx.handle("sessionPrefs.set", async (params) => {
+  registerHandler("sessionPrefs.markManual", async (params) => {
     const threadId = typeof params?.threadId === "string" ? params.threadId.trim() : "";
-    const result = await updateSessionTitlePref(ctx.dataDir, threadId, {
+    const title = typeof params?.title === "string" ? params.title.trim().slice(0, 120) : "";
+    if (!threadId || !title) {
+      throw createCodedError("INVALID_ARGUMENT", "缺少会话 ID 或人工标题。");
+    }
+    autoTitleWatcher.markManual(threadId);
+    const updated = await updateSessionTitlePref(ctx.dataDir, threadId, {
+      manualTitle: title,
+      hidden: true,
+    });
+    return cleanJson({
+      threadId,
+      pref: updated.pref,
+      sessions: updated.sessions,
+    });
+  });
+
+  registerHandler("sessionPrefs.set", async (params) => {
+    const threadId = typeof params?.threadId === "string" ? params.threadId.trim() : "";
+    let result = await updateSessionTitlePref(ctx.dataDir, threadId, {
       ...(typeof params?.mode === "string" ? { mode: params.mode } : {}),
       ...(typeof params?.generatedOnce === "boolean" ? { generatedOnce: params.generatedOnce } : {}),
       ...(typeof params?.hidden === "boolean" ? { hidden: params.hidden } : {}),
       ...(typeof params?.nativeTitle === "string" ? { nativeTitle: params.nativeTitle } : {}),
       ...(typeof params?.aiTitle === "string" ? { aiTitle: params.aiTitle } : {}),
+      ...(typeof params?.manualTitle === "string" ? { manualTitle: params.manualTitle } : {}),
     });
     if (params?.mode === "ai" || params?.generatedOnce === false) {
-      autoTitledIds.delete(threadId);
+      autoTitleWatcher.resetThread(threadId);
     }
 
     // 切换单会话 AI / 原生模式时，若存在已记录的对应标题快照则立即真实还原，让切换立竿见影
@@ -450,16 +457,18 @@ export async function activate(ctx, options = {}) {
     let appliedSource = "";
     if (params?.applyTitle === true && threadId) {
       if (params?.mode === "native" && result.pref.nativeTitle) {
-        const renamed = await bridge.renameSession(threadId, result.pref.nativeTitle).catch(() => null);
+        const renamed = await renameSessionTracked(threadId, result.pref.nativeTitle).catch(() => null);
         if (renamed?.name) {
           appliedTitle = renamed.name;
           appliedSource = "native";
+          result = await updateSessionTitlePref(ctx.dataDir, threadId, { manualTitle: "" });
         }
       } else if (params?.mode === "ai" && result.pref.aiTitle) {
-        const renamed = await bridge.renameSession(threadId, result.pref.aiTitle).catch(() => null);
+        const renamed = await renameSessionTracked(threadId, result.pref.aiTitle).catch(() => null);
         if (renamed?.name) {
           appliedTitle = renamed.name;
           appliedSource = "ai";
+          result = await updateSessionTitlePref(ctx.dataDir, threadId, { manualTitle: "" });
         }
       }
     }
@@ -472,7 +481,7 @@ export async function activate(ctx, options = {}) {
     });
   });
 
-  ctx.handle("session.generateTitleNow", async (params) => {
+  registerHandler("session.generateTitleNow", async (params) => {
     const threadId = typeof params?.threadId === "string" ? params.threadId.trim() : "";
     const locale = typeof params?.locale === "string" ? params.locale : "zh-CN";
     const fallbackText = typeof params?.fallbackText === "string" ? params.fallbackText.trim() : "";
@@ -503,13 +512,14 @@ export async function activate(ctx, options = {}) {
       !existingPref?.nativeTitle && context?.title && context.title !== existingPref?.aiTitle
         ? context.title
         : "";
-    await bridge.renameSession(threadId, cleanTitle);
+    await renameSessionTracked(threadId, cleanTitle);
     const updated = await updateSessionTitlePref(ctx.dataDir, threadId, {
       mode: "ai",
       generatedOnce: true,
       hidden: settings.hideAfterFirstTitle,
       ...(nativeSnapshot ? { nativeTitle: nativeSnapshot } : {}),
       aiTitle: cleanTitle,
+      manualTitle: "",
     });
     return cleanJson({
       threadId,
@@ -521,7 +531,7 @@ export async function activate(ctx, options = {}) {
     });
   });
 
-  ctx.handle("session.generateNativeTitleNow", async (params) => {
+  registerHandler("session.generateNativeTitleNow", async (params) => {
     const threadId = typeof params?.threadId === "string" ? params.threadId.trim() : "";
     const fallbackText = typeof params?.fallbackText === "string" ? params.fallbackText.trim() : "";
     if (!threadId) {
@@ -543,11 +553,12 @@ export async function activate(ctx, options = {}) {
     if (!cleanTitle) {
       throw createCodedError("GENERATION_EMPTY", "原生标题生成未返回有效标题。");
     }
-    await bridge.renameSession(threadId, cleanTitle);
+    await renameSessionTracked(threadId, cleanTitle);
     const updated = await updateSessionTitlePref(ctx.dataDir, threadId, {
       mode: "native",
       hidden: true,
       nativeTitle: cleanTitle,
+      manualTitle: "",
     });
     return cleanJson({
       threadId,
@@ -558,7 +569,7 @@ export async function activate(ctx, options = {}) {
     });
   });
 
-  ctx.handle("settings.save", async (params) => {
+  registerHandler("settings.save", async (params) => {
     const existing = await readMergedSettings();
     const patch = params && typeof params === "object" && !Array.isArray(params) ? params : {};
     const merged = normalizeSettings({
@@ -577,12 +588,21 @@ export async function activate(ctx, options = {}) {
     return cleanJson({ settings: saved });
   });
 
-  ctx.handle("provider.save", async (params) => {
+  registerHandler("provider.save", async (params) => {
     const payload = params && typeof params === "object" ? params : {};
-    const { provider, secretRecord } = await upsertProvider(ctx.dataDir, payload);
+    const { provider, secretRecord, apiKeyClearedDueToOriginChange } = await upsertProvider(
+      ctx.dataDir,
+      payload,
+    );
 
     if (payload.testConnection === false) {
-      return cleanJson({ provider, tested: false, models: provider.models, error: "" });
+      return cleanJson({
+        provider,
+        tested: false,
+        models: provider.models,
+        error: "",
+        apiKeyClearedDueToOriginChange,
+      });
     }
 
     try {
@@ -592,7 +612,14 @@ export async function activate(ctx, options = {}) {
         models,
         error: "",
       });
-      return cleanJson({ provider: updated, tested: true, ok: true, models, error: "" });
+      return cleanJson({
+        provider: updated,
+        tested: true,
+        ok: true,
+        models,
+        error: "",
+        apiKeyClearedDueToOriginChange,
+      });
     } catch (error) {
       const msg = maskSecrets(error?.message || String(error), secretRecord.apiKey ? [secretRecord.apiKey] : []);
       // 如果用户填写了手动模型 ID，仍允许保存并在步骤 2 中选用
@@ -609,11 +636,12 @@ export async function activate(ctx, options = {}) {
         models: hasManual ? secretRecord.manualModels : [],
         warning: hasManual ? msg : "",
         error: hasManual ? "" : msg,
+        apiKeyClearedDueToOriginChange,
       });
     }
   });
 
-  ctx.handle("provider.test", async (params) => {
+  registerHandler("provider.test", async (params) => {
     const providerId = typeof params?.id === "string" ? params.id.trim() : "";
     const record = await getProviderWithSecret(ctx.dataDir, providerId);
     if (!record) {
@@ -638,7 +666,7 @@ export async function activate(ctx, options = {}) {
     }
   });
 
-  ctx.handle("provider.toggle", async (params) => {
+  registerHandler("provider.toggle", async (params) => {
     const providerId = typeof params?.id === "string" ? params.id.trim() : "";
     const enabled = Boolean(params?.enabled);
     if (providerId === CODEXHOST_PROVIDER_ID) {
@@ -650,7 +678,7 @@ export async function activate(ctx, options = {}) {
     return cleanJson({ provider });
   });
 
-  ctx.handle("provider.delete", async (params) => {
+  registerHandler("provider.delete", async (params) => {
     const providerId = typeof params?.id === "string" ? params.id.trim() : "";
     const deleted = await deleteProvider(ctx.dataDir, providerId);
     if (deleted) {
@@ -671,7 +699,7 @@ export async function activate(ctx, options = {}) {
     return cleanJson({ deleted });
   });
 
-  ctx.handle("codexhost.refresh", async () => {
+  registerHandler("codexhost.refresh", async () => {
     const codexHost = await refreshCodexHostState(true);
     const settings = await readMergedSettings();
     return cleanJson({
@@ -682,7 +710,7 @@ export async function activate(ctx, options = {}) {
     });
   });
 
-  ctx.handle("context.reportSession", async (params) => {
+  registerHandler("context.reportSession", async (params) => {
     if (!params || typeof params !== "object") {
       activeWebSession = null;
     } else {
@@ -696,7 +724,7 @@ export async function activate(ctx, options = {}) {
     return cleanJson({ ok: true });
   });
 
-  ctx.handle("sessions.list", async () => {
+  registerHandler("sessions.list", async () => {
     const result = await bridge.listSessionsAndWorkspaces(ctx);
     return cleanJson({
       ...result,
@@ -704,13 +732,13 @@ export async function activate(ctx, options = {}) {
     });
   });
 
-  ctx.handle("session.context", async (params) => {
+  registerHandler("session.context", async (params) => {
     const threadId = typeof params?.threadId === "string" ? params.threadId.trim() : "";
     const context = await bridge.readSessionContext(threadId);
     return cleanJson(context);
   });
 
-  ctx.handle("session.rename", async (params) => {
+  registerHandler("session.rename", async (params) => {
     const threadId = typeof params?.threadId === "string" ? params.threadId.trim() : "";
     const title = sanitizeGeneratedTitle(params?.title);
     const [allPrefs, context] = await Promise.all([
@@ -722,7 +750,7 @@ export async function activate(ctx, options = {}) {
       !existingPref?.nativeTitle && context?.title && context.title !== existingPref?.aiTitle
         ? context.title
         : "";
-    const renamed = await bridge.renameSession(threadId, title);
+    const renamed = await renameSessionTracked(threadId, title);
     if (params?.markGenerated !== false) {
       const settings = await readMergedSettings();
       await updateSessionTitlePref(ctx.dataDir, threadId, {
@@ -730,12 +758,13 @@ export async function activate(ctx, options = {}) {
         hidden: settings.hideAfterFirstTitle,
         ...(nativeSnapshot ? { nativeTitle: nativeSnapshot } : {}),
         aiTitle: title,
+        manualTitle: "",
       }).catch(() => undefined);
     }
     return cleanJson(renamed);
   });
 
-  ctx.handle("git.inspect", async (params) => {
+  registerHandler("git.inspect", async (params) => {
     const repoPath = typeof params?.repoPath === "string" ? params.repoPath.trim() : "";
     const scope =
       params?.scope === "staged" || params?.scope === "unstaged" ? params.scope : "auto";
@@ -744,7 +773,7 @@ export async function activate(ctx, options = {}) {
     return cleanJson(summary);
   });
 
-  ctx.handle("generate.start", async (params) => {
+  registerHandler("generate.start", async (params) => {
     pruneJobs();
     const payload = params && typeof params === "object" ? params : {};
     const task = GENERATION_TASKS.includes(payload.task) ? payload.task : "custom";
@@ -752,35 +781,19 @@ export async function activate(ctx, options = {}) {
     const settings = await readMergedSettings();
     const target = await resolveExecutionTarget(settings, task, payload.targetOverride || null);
 
-    let input = typeof payload.input === "string" ? payload.input : "";
-    let gitSummary = null;
-
-    if (task === "title" && !input.trim() && typeof payload.threadId === "string" && payload.threadId.trim()) {
-      const context = await bridge.readSessionContext(payload.threadId.trim());
-      input = context.excerpt || context.title || "";
-    }
-
-    if ((task === "commit" || task === "pr" || task === "branch") && typeof payload.repoPath === "string" && payload.repoPath.trim()) {
-      gitSummary = await inspectGitRepository(payload.repoPath.trim(), {
-        scope: payload.gitScope || "auto",
-        baseBranch: payload.baseBranch || "",
-      }).catch(() => null);
-    }
-
-    const { systemPrompt, userPrompt } = buildGenerationPrompts({
-      task,
-      input,
-      extraContext: typeof payload.extraContext === "string" ? payload.extraContext : "",
-      gitSummary,
-      settings: {
-        ...settings,
-        ...(typeof payload.commitStyle === "string" ? { commitStyle: payload.commitStyle } : {}),
-        ...(typeof payload.titleInstructionsOverride === "string"
-          ? { titleInstructions: payload.titleInstructionsOverride }
-          : {}),
-      },
-      locale,
-    });
+    const rawInput = typeof payload.input === "string" ? payload.input : "";
+    const threadId = typeof payload.threadId === "string" ? payload.threadId.trim() : "";
+    const repoPath = typeof payload.repoPath === "string" ? payload.repoPath.trim() : "";
+    const extraContext = typeof payload.extraContext === "string" ? payload.extraContext : "";
+    const gitScope = payload.gitScope || "auto";
+    const baseBranch = payload.baseBranch || "";
+    const promptSettings = {
+      ...settings,
+      ...(typeof payload.commitStyle === "string" ? { commitStyle: payload.commitStyle } : {}),
+      ...(typeof payload.titleInstructionsOverride === "string"
+        ? { titleInstructions: payload.titleInstructionsOverride }
+        : {}),
+    };
 
     const jobId = randomUUID();
     const controller = new AbortController();
@@ -804,6 +817,36 @@ export async function activate(ctx, options = {}) {
 
     void (async () => {
       try {
+        let input = rawInput;
+        let gitSummary = null;
+
+        if (task === "title" && !input.trim() && threadId) {
+          const context = await bridge.readSessionContext(threadId);
+          input = context.excerpt || context.title || "";
+        }
+
+        if ((task === "commit" || task === "pr" || task === "branch") && repoPath) {
+          gitSummary = await inspectGitRepository(repoPath, {
+            scope: gitScope,
+            baseBranch,
+            signal: controller.signal,
+          }).catch((err) => {
+            if (controller.signal.aborted || err?.code === "ABORTED") throw err;
+            return null;
+          });
+        }
+
+        if (controller.signal.aborted || job.status !== "streaming") return;
+
+        const { systemPrompt, userPrompt } = buildGenerationPrompts({
+          task,
+          input,
+          extraContext,
+          gitSummary,
+          settings: promptSettings,
+          locale,
+        });
+
         const onDelta = (chunk) => {
           if (!chunk || job.status !== "streaming") return;
           job.text += chunk;
@@ -851,7 +894,12 @@ export async function activate(ctx, options = {}) {
           return;
         }
         job.status = "error";
-        job.error = maskSecrets(error?.message || String(error), secrets).slice(0, 400);
+        if (target.kind === "custom" && isProviderAuthError(error)) {
+          const authErr = await handleCustomProviderAuthError(target, error);
+          job.error = authErr.message.slice(0, 400);
+        } else {
+          job.error = maskSecrets(error?.message || String(error), secrets).slice(0, 400);
+        }
         job.updatedAt = Date.now();
       }
     })();
@@ -863,7 +911,7 @@ export async function activate(ctx, options = {}) {
     });
   });
 
-  ctx.handle("generate.poll", (params) => {
+  registerHandler("generate.poll", (params) => {
     const jobId = typeof params?.jobId === "string" ? params.jobId.trim() : "";
     const cursor =
       typeof params?.cursor === "number" && Number.isFinite(params.cursor) && params.cursor >= 0
@@ -886,7 +934,7 @@ export async function activate(ctx, options = {}) {
     });
   });
 
-  ctx.handle("generate.cancel", (params) => {
+  registerHandler("generate.cancel", (params) => {
     const jobId = typeof params?.jobId === "string" ? params.jobId.trim() : "";
     const job = jobs.get(jobId);
     if (!job) return cleanJson({ cancelled: false });
@@ -900,10 +948,7 @@ export async function activate(ctx, options = {}) {
 
   return () => {
     disposed = true;
-    if (autoTitleTimer) {
-      clearInterval(autoTitleTimer);
-      autoTitleTimer = null;
-    }
+    autoTitleWatcher?.close();
     for (const job of jobs.values()) {
       try {
         job.controller.abort();

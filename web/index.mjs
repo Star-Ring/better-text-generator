@@ -1,9 +1,10 @@
 /**
  * CH Web 宿主注入入口
  * 1. 只读监听当前激活会话（id、title、cwd），同步给同页 widget 与共享后端
- * 2. 在侧栏会话行前挂载可隐藏的极简 AI 标题生成按键（首次生成后自动隐藏）
- * 3. 在会话「更多 (...)」菜单的「归档会话」与「删除会话」之间注入 AI 生成标题与单会话 AI/原生切换
- * 4. 在 Git 提交框旁挂载可隐藏的 AI 生成提交信息快捷按键
+ * 2. 在侧栏会话行挂载可隐藏的 AI 标题生成按键（顶层缩进行走 gutter，置顶/平铺/子会话走行尾 trailing，绝不叠盖图标）
+ * 3. 为已 AI 命名与人工锁定会话渲染只读来源徽标（紫色 ✦ / 琥珀色 ✎），防止误覆盖并捕获手动重命名
+ * 4. 在会话「更多 (...)」菜单的「归档会话」与「删除会话」之间注入 AI 生成标题与单会话 AI/原生切换
+ * 5. 在 Git 提交框旁挂载可隐藏的 AI 生成提交信息快捷按键
  */
 
 import { invokeBackend, runStreamingJob } from "../shared/client.mjs";
@@ -14,11 +15,13 @@ const ACTIVE_SESSION_EVENT = "cx-text-gen:active-session";
 const PREFS_CHANGED_EVENT = "cx-text-gen:prefs-changed";
 const SESSION_ROW_SELECTOR = '[role="treeitem"][data-row-key]';
 const ROW_BTN_ATTR = "data-cx-tg-row-btn";
+const ROW_BADGE_ATTR = "data-cx-tg-title-badge";
 const MENU_GROUP_ATTR = "data-cx-tg-menu-group";
 const GIT_BTN_ATTR = "data-cx-tg-git-btn";
 const TOAST_ATTR = "data-cx-tg-toast";
 
 const SPARK_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 3v2.5M20.25 4.25h-2.5"/></svg>`;
+const MANUAL_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 3a2.85 2.85 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>`;
 const NATIVE_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>`;
 const TOGGLE_ON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="7" width="19" height="10" rx="5" fill="currentColor" fill-opacity="0.18"/><circle cx="16" cy="12" r="2.8" fill="currentColor"/></svg>`;
 const TOGGLE_OFF_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="7" width="19" height="10" rx="5"/><circle cx="8" cy="12" r="2.6" fill="currentColor" fill-opacity="0.72"/></svg>`;
@@ -62,7 +65,7 @@ function findExpandedSessionRow(doc) {
 
 function hasExpandedNonSessionRow(doc) {
   const expanded = doc.querySelectorAll(
-    '[role="treeitem"][data-row-key] button[aria-haspopup="menu"][aria-expanded="true"], [role="treeitem"][data-group-room-id] button[aria-expanded="true"]',
+    '[role="treeitem"][data-row-key] button[aria-haspopup="menu"][aria-expanded="true"], [role="treeitem"][data-group-room-id] button[aria-expanded="true"]:not([data-group-expand], [data-thread-icon-toggle])',
   );
   for (const trigger of expanded) {
     const row = trigger.closest(SESSION_ROW_SELECTOR);
@@ -107,16 +110,22 @@ export async function activate(api) {
   const doc = document;
   let settings = normalizeSettings(await api.storage.get().catch(() => ({})));
   let sessionPrefs = {};
+  let titleTargetAvailable = false;
   let activeSession = null;
   let lastTrigger = { threadId: null, title: "", at: 0 };
   const busyThreads = new Set();
   const togglingThreads = new Set();
   const mountedRowButtons = new Map();
+  const mountedRowBadges = new Map();
   const mountedMenus = new Set();
   const mountedGitButtons = new Map();
+  const lastRowTitles = new Map();
+  let pendingManualRename = null; // { threadId, prevTitle, at }
   let toastMount = null;
   let toastTimer = 0;
   let reportTimer = 0;
+  let titleChangeRefreshTimer = 0;
+  let prefsPollTimer = 0;
   let lastSessionKey = "";
   let syncRaf = 0;
 
@@ -148,11 +157,48 @@ export async function activate(api) {
     try {
       window.dispatchEvent(
         new CustomEvent(PREFS_CHANGED_EVENT, {
-          detail: { sessionPrefs },
+          detail: { sessionPrefs, titleTargetAvailable },
         }),
       );
     } catch {
       // 忽略广播异常
+    }
+  }
+
+  function schedulePrefsRefresh() {
+    if (titleChangeRefreshTimer || api.signal.aborted) return;
+    titleChangeRefreshTimer = window.setTimeout(() => {
+      titleChangeRefreshTimer = 0;
+      void refreshPrefs();
+    }, 260);
+  }
+
+  async function markThreadManual(threadId, title) {
+    if (!threadId || !title || api.signal.aborted) return;
+    const prev = sessionPrefs[threadId] || {};
+    if (prev.manualTitle === title) return;
+    sessionPrefs = {
+      ...sessionPrefs,
+      [threadId]: {
+        ...prev,
+        manualTitle: title,
+        hidden: true,
+        updatedAt: Date.now(),
+      },
+    };
+    broadcastPrefs();
+    scheduleSync();
+    try {
+      const res = await invokeBackend(api, "sessionPrefs.markManual", { threadId, title });
+      if (res?.sessions && typeof res.sessions === "object") {
+        sessionPrefs = res.sessions;
+      } else if (res?.pref) {
+        sessionPrefs = { ...sessionPrefs, [threadId]: res.pref };
+      }
+      broadcastPrefs();
+      scheduleSync();
+    } catch {
+      // 忽略瞬态错误，留待后续刷新
     }
   }
 
@@ -164,6 +210,9 @@ export async function activate(api) {
       if (res?.settings) settings = normalizeSettings(res.settings);
       if (res?.sessions && typeof res.sessions === "object") {
         sessionPrefs = res.sessions;
+      }
+      if (typeof res?.titleTargetAvailable === "boolean") {
+        titleTargetAvailable = res.titleTargetAvailable;
       }
       broadcastPrefs();
       scheduleSync();
@@ -209,6 +258,15 @@ export async function activate(api) {
       }
     } catch (error) {
       showToast(error instanceof Error ? error.message : String(error));
+      if (
+        error?.code === "AUTH_ERROR" ||
+        error?.code === "NO_MODEL_CONFIGURED" ||
+        error?.code === "PROVIDER_DISABLED" ||
+        error?.code === "PROVIDER_NOT_FOUND"
+      ) {
+        titleTargetAvailable = false;
+        void refreshPrefs();
+      }
     } finally {
       busyThreads.delete(threadId);
       scheduleSync();
@@ -236,6 +294,7 @@ export async function activate(api) {
         hidden: nextHidden,
         nativeTitle: prevPref?.nativeTitle || "",
         aiTitle: prevPref?.aiTitle || "",
+        manualTitle: "",
         updatedAt: Date.now(),
       },
     };
@@ -286,11 +345,81 @@ export async function activate(api) {
     }
   }
 
+  function removeRowBadge(row) {
+    const mounted = mountedRowBadges.get(row);
+    if (mounted) {
+      mounted.dispose();
+      mountedRowBadges.delete(row);
+    }
+  }
+
+  /**
+   * 决定行内按键与来源徽标的落位：
+   * - 顶层缩进工作区行（padStart >= 24 且非子会话）使用左侧留白槽 gutter，保证图标与标题左对齐
+   * - 置顶 / 平铺 / 子会话行彻底禁止叠盖智能体图标，统一使用 trailing 落位
+   */
+  function resolveRowPlacement(row) {
+    const style = window.getComputedStyle(row);
+    const padStart = Number.parseFloat(style.paddingInlineStart || style.paddingLeft || "0") || 0;
+    const depth = Number.parseInt(row.getAttribute("data-thread-depth") || "0", 10) || 0;
+    return {
+      placement: padStart >= 24 && depth === 0 ? "gutter" : "trailing",
+      nested: depth > 0,
+    };
+  }
+
+  function resolveRowButtonMountSpec(row, placement) {
+    if (placement === "gutter") {
+      return {
+        target: row.querySelector('[class*="sessionMain"]') ?? row,
+        position: "prepend",
+        inRowActions: false,
+      };
+    }
+    const rowActions = row.querySelector("[data-row-actions]");
+    if (rowActions) {
+      return {
+        target: rowActions,
+        position: "prepend",
+        inRowActions: true,
+      };
+    }
+    return {
+      target: row.querySelector('[class*="sessionMain"]') ?? row,
+      position: "append",
+      inRowActions: false,
+    };
+  }
+
+  function resolveRowBadgeMountSpec(row, placement) {
+    if (placement === "gutter") {
+      return {
+        target: row.querySelector('[class*="sessionMain"]') ?? row,
+        position: "prepend",
+      };
+    }
+    return {
+      target:
+        row.querySelector('[class*="titleGroup"]') ??
+        row.querySelector('[class*="sessionMain"]') ??
+        row,
+      position: "append",
+    };
+  }
+
+  function resolveRowButtonTip(copy, policy, busy) {
+    if (busy) return copy.rowGenerating;
+    if (policy.titleOrigin === "ai") return copy.rowGenerateAiRegenTip;
+    if (policy.titleOrigin === "native") return copy.rowGenerateNativeTip;
+    return copy.rowGenerateTip;
+  }
+
   function syncSessionRowButtons() {
     if (api.signal.aborted) return;
     const rows = doc.querySelectorAll(SESSION_ROW_SELECTOR);
     const seen = new Set();
     const copy = t().inline;
+    let detectedTitleMutation = false;
 
     for (const row of rows) {
       if (row.hasAttribute("data-group-room-id")) continue;
@@ -298,58 +427,162 @@ export async function activate(api) {
       if (!threadId) continue;
       seen.add(row);
 
-      const policy = resolveSessionTitlePolicy(settings, sessionPrefs[threadId]);
-      const busy = busyThreads.has(threadId);
+      const rowTitle = extractRowTitle(row);
+      const prevTitle = lastRowTitles.get(threadId);
+      if (prevTitle !== undefined && prevTitle !== rowTitle) {
+        detectedTitleMutation = true;
+        // 捕获用户在原版宿主原生「重命名」弹窗中提交的新标题，立即写入 manualTitle 锁定
+        if (
+          pendingManualRename &&
+          pendingManualRename.threadId === threadId &&
+          Date.now() - pendingManualRename.at <= 60_000 &&
+          !busyThreads.has(threadId) &&
+          !togglingThreads.has(threadId) &&
+          rowTitle &&
+          rowTitle !== pendingManualRename.prevTitle
+        ) {
+          pendingManualRename = null;
+          void markThreadManual(threadId, rowTitle);
+        }
+      }
+      lastRowTitles.set(threadId, rowTitle);
 
+      const policy = resolveSessionTitlePolicy(settings, sessionPrefs[threadId], {
+        targetAvailable: titleTargetAvailable,
+        currentTitle: rowTitle,
+      });
+      const busy = busyThreads.has(threadId);
+      const { placement, nested } = resolveRowPlacement(row);
+
+      // 1. 可点击的 AI 标题生成快捷按键（仅对未锁定且未自动隐藏的会话显示）
       if (!policy.showRowButton && !busy) {
         removeRowButton(row);
-        continue;
-      }
+      } else {
+        const spec = resolveRowButtonMountSpec(row, placement);
+        const existing = mountedRowButtons.get(row);
+        const tip = resolveRowButtonTip(copy, policy, busy);
+        if (
+          existing &&
+          existing.container.isConnected &&
+          existing.mountTarget === spec.target &&
+          existing.placement === placement
+        ) {
+          existing.container.dataset.placement = placement;
+          existing.container.dataset.nested = String(nested);
+          existing.container.dataset.inActions = String(spec.inRowActions);
+          const btn = existing.container.querySelector("button");
+          if (btn) {
+            btn.dataset.busy = String(busy);
+            btn.dataset.origin = policy.titleOrigin;
+            btn.disabled = busy;
+            btn.title = tip;
+            btn.setAttribute("aria-label", tip);
+          }
+        } else {
+          existing?.dispose();
+          const mounted = api.dom.mount(spec.target, spec.position);
+          if (mounted) {
+            mounted.container.className = "cx-tg-row-btn-host";
+            mounted.container.setAttribute(ROW_BTN_ATTR, threadId);
+            mounted.container.dataset.placement = placement;
+            mounted.container.dataset.nested = String(nested);
+            mounted.container.dataset.inActions = String(spec.inRowActions);
 
-      const existing = mountedRowButtons.get(row);
-      if (existing && existing.container.isConnected) {
-        const btn = existing.container.querySelector("button");
-        if (btn) {
-          btn.dataset.busy = String(busy);
-          btn.disabled = busy;
-          btn.title = busy ? copy.rowGenerating : copy.rowGenerateTip;
-          btn.setAttribute("aria-label", btn.title);
+            const btn = doc.createElement("button");
+            btn.type = "button";
+            btn.className = "cx-tg-row-btn";
+            btn.dataset.busy = String(busy);
+            btn.dataset.origin = policy.titleOrigin;
+            btn.disabled = busy;
+            btn.title = tip;
+            btn.setAttribute("aria-label", tip);
+            btn.innerHTML = SPARK_SVG;
+            btn.addEventListener("click", (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              void generateTitleForSession(threadId, extractRowTitle(row));
+            });
+            mounted.container.append(btn);
+            mountedRowButtons.set(row, {
+              ...mounted,
+              mountTarget: spec.target,
+              placement,
+            });
+          }
         }
-        continue;
       }
 
-      existing?.dispose();
-      const target = row.querySelector('[class*="sessionMain"]') ?? row;
-      const mounted = api.dom.mount(target, "prepend");
-      if (!mounted) continue;
-      mounted.container.className = "cx-tg-row-btn-host";
-      mounted.container.setAttribute(ROW_BTN_ATTR, threadId);
+      // 2. 只读标题来源徽标（紫色 ✦ = AI 生成；琥珀色 ✎ = 人工设置；绝不触发误覆盖）
+      const badgeKind = busy ? null : policy.rowBadge;
+      if (!badgeKind) {
+        removeRowBadge(row);
+      } else {
+        const spec = resolveRowBadgeMountSpec(row, placement);
+        const existingBadge = mountedRowBadges.get(row);
+        const badgeTip = badgeKind === "manual" ? copy.rowBadgeManualTip : copy.rowBadgeAiTip;
+        if (
+          existingBadge &&
+          existingBadge.container.isConnected &&
+          existingBadge.mountTarget === spec.target &&
+          existingBadge.placement === placement
+        ) {
+          existingBadge.container.dataset.placement = placement;
+          existingBadge.container.dataset.nested = String(nested);
+          const glyph = existingBadge.container.querySelector(".cx-tg-row-badge");
+          if (glyph) {
+            if (glyph.dataset.origin !== badgeKind) {
+              glyph.dataset.origin = badgeKind;
+              glyph.setAttribute(ROW_BADGE_ATTR, badgeKind);
+              glyph.innerHTML = badgeKind === "manual" ? MANUAL_SVG : SPARK_SVG;
+            }
+            glyph.title = badgeTip;
+            glyph.setAttribute("aria-label", badgeTip);
+          }
+        } else {
+          existingBadge?.dispose();
+          const mounted = api.dom.mount(spec.target, spec.position);
+          if (mounted) {
+            mounted.container.className = "cx-tg-row-badge-host";
+            mounted.container.dataset.threadId = threadId;
+            mounted.container.dataset.placement = placement;
+            mounted.container.dataset.nested = String(nested);
 
-      const btn = doc.createElement("button");
-      btn.type = "button";
-      btn.className = "cx-tg-row-btn";
-      btn.dataset.busy = String(busy);
-      btn.title = busy ? copy.rowGenerating : copy.rowGenerateTip;
-      btn.setAttribute("aria-label", btn.title);
-      btn.innerHTML = SPARK_SVG;
-      btn.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        void generateTitleForSession(threadId, extractRowTitle(row));
-      });
-      mounted.container.append(btn);
-      mountedRowButtons.set(row, mounted);
+            const glyph = doc.createElement("span");
+            glyph.className = "cx-tg-row-badge";
+            glyph.setAttribute(ROW_BADGE_ATTR, badgeKind);
+            glyph.dataset.origin = badgeKind;
+            glyph.title = badgeTip;
+            glyph.setAttribute("aria-label", badgeTip);
+            glyph.innerHTML = badgeKind === "manual" ? MANUAL_SVG : SPARK_SVG;
+            mounted.container.append(glyph);
+            mountedRowBadges.set(row, {
+              ...mounted,
+              mountTarget: spec.target,
+              placement,
+            });
+          }
+        }
+      }
     }
 
     for (const [row] of [...mountedRowButtons]) {
       if (!seen.has(row) || !row.isConnected) removeRowButton(row);
     }
+    for (const [row] of [...mountedRowBadges]) {
+      if (!seen.has(row) || !row.isConnected) removeRowBadge(row);
+    }
+
+    if (detectedTitleMutation) {
+      schedulePrefsRefresh();
+    }
   }
 
   function updateSessionMenuGroup(group, threadId, title) {
     const copy = t().inline;
-    const policy = resolveSessionTitlePolicy(settings, sessionPrefs[threadId]);
-    const signature = `${threadId}:${policy.aiEnabled}:${policy.generatedOnce}`;
+    const policy = resolveSessionTitlePolicy(settings, sessionPrefs[threadId], {
+      currentTitle: title,
+    });
+    const signature = `${threadId}:${policy.aiEnabled}:${policy.generatedOnce}:${policy.titleOrigin}`;
     group.setAttribute(MENU_GROUP_ATTR, signature);
     group.dataset.cxTgThreadId = threadId;
     group.dataset.cxTgTitle = title || "";
@@ -364,7 +597,7 @@ export async function activate(api) {
       const labelSpan = genBtn.querySelector(".cx-tg-web-menuitem-label");
       if (labelSpan) {
         labelSpan.textContent = policy.aiEnabled
-          ? policy.generatedOnce
+          ? policy.titleOrigin === "ai"
             ? copy.menuRegenerate
             : copy.menuGenerate
           : copy.menuGenerateNative;
@@ -393,14 +626,19 @@ export async function activate(api) {
 
   function buildSessionMenuGroup(menu, threadId, title) {
     const copy = t().inline;
-    const policy = resolveSessionTitlePolicy(settings, sessionPrefs[threadId]);
+    const policy = resolveSessionTitlePolicy(settings, sessionPrefs[threadId], {
+      currentTitle: title,
+    });
     const nativeItem = menu.querySelector('button[role="menuitem"]:not([data-cx-tg-menuitem])');
     const nativeIcon = nativeItem?.querySelector("span");
     const nativeLabel = nativeItem?.querySelectorAll("span")?.[1];
 
     const group = doc.createElement("div");
     group.className = "cx-tg-web-menu-group";
-    group.setAttribute(MENU_GROUP_ATTR, `${threadId}:${policy.aiEnabled}:${policy.generatedOnce}`);
+    group.setAttribute(
+      MENU_GROUP_ATTR,
+      `${threadId}:${policy.aiEnabled}:${policy.generatedOnce}:${policy.titleOrigin}`,
+    );
     group.dataset.cxTgThreadId = threadId;
     group.dataset.cxTgTitle = title || "";
 
@@ -454,7 +692,7 @@ export async function activate(api) {
       itemRole: "generate",
       iconHtml: policy.aiEnabled ? SPARK_SVG : NATIVE_SVG,
       label: policy.aiEnabled
-        ? policy.generatedOnce
+        ? policy.titleOrigin === "ai"
           ? copy.menuRegenerate
           : copy.menuGenerate
         : copy.menuGenerateNative,
@@ -482,9 +720,9 @@ export async function activate(api) {
   function injectIntoMenu(menu) {
     if (api.signal.aborted) return;
     if (menu.closest('[role="menu"]') !== menu) return;
-    if (hasExpandedNonSessionRow(doc)) return;
 
     const expanded = findExpandedSessionRow(doc);
+    if (!expanded && hasExpandedNonSessionRow(doc)) return;
     let threadId = expanded?.threadId ?? menu.dataset.cxTgThreadId ?? null;
     let title = expanded ? extractRowTitle(expanded.row) : (menu.dataset.cxTgTitle || "");
     let confirmed = Boolean(expanded || menu.dataset.cxTgThreadId);
@@ -501,8 +739,10 @@ export async function activate(api) {
     if (title) menu.dataset.cxTgTitle = title;
 
     const container = menu.querySelector(':scope > [role="presentation"]') ?? menu;
-    const policy = resolveSessionTitlePolicy(settings, sessionPrefs[threadId]);
-    const signature = `${threadId}:${policy.aiEnabled}:${policy.generatedOnce}`;
+    const policy = resolveSessionTitlePolicy(settings, sessionPrefs[threadId], {
+      currentTitle: title,
+    });
+    const signature = `${threadId}:${policy.aiEnabled}:${policy.generatedOnce}:${policy.titleOrigin}`;
     const existing = container.querySelector(`[${MENU_GROUP_ATTR}]`);
     if (existing) {
       if (existing.getAttribute(MENU_GROUP_ATTR) === signature) return;
@@ -512,12 +752,14 @@ export async function activate(api) {
     }
 
     const group = buildSessionMenuGroup(menu, threadId, title);
-    // 精准插入在「删除会话」之前（位于「归档会话」与「删除会话」之间，对齐图二红框）
+    // 精准插入在「删除会话」之前（位于「归档会话」与「删除会话」之间）
     const nativeItems = [...container.querySelectorAll('button[role="menuitem"]:not([data-cx-tg-menuitem])')];
     const deleteItem = nativeItems.find((btn) => /删除会话|delete\s+session/iu.test(btn.textContent || ""));
-    const deleteAnchor = deleteItem?.closest("div") || deleteItem;
-    if (deleteAnchor && deleteAnchor.parentElement === container) {
-      container.insertBefore(group, deleteAnchor);
+    const deleteAnchor = deleteItem?.closest("div");
+    if (deleteAnchor && deleteAnchor !== container && container.contains(deleteAnchor)) {
+      deleteAnchor.before(group);
+    } else if (deleteItem) {
+      deleteItem.before(group);
     } else {
       container.append(group);
     }
@@ -613,6 +855,20 @@ export async function activate(api) {
   }
 
   const recordPointer = (event) => {
+    const menuItem = event.target?.closest?.('[role="menuitem"]:not([data-cx-tg-menuitem])');
+    if (menuItem) {
+      const menu = menuItem.closest('[role="menu"]');
+      const menuThreadId = menu?.dataset?.cxTgThreadId;
+      const text = (menuItem.textContent || "").trim();
+      if (menuThreadId && /^(?:重命名|重命名会话|rename(?:\s+session)?)$/iu.test(text)) {
+        pendingManualRename = {
+          threadId: menuThreadId,
+          prevTitle: menu.dataset.cxTgTitle || lastRowTitles.get(menuThreadId) || "",
+          at: Date.now(),
+        };
+      }
+      return;
+    }
     const row = event.target?.closest?.(SESSION_ROW_SELECTOR);
     if (!row || row.hasAttribute("data-group-room-id")) return;
     const threadId = parseSessionIdFromRowKey(row.getAttribute("data-row-key") || "");
@@ -672,6 +928,7 @@ export async function activate(api) {
       ...(next && typeof next === "object" ? next : {}),
     });
     scheduleSync();
+    void refreshPrefs();
   });
 
   window.addEventListener(
@@ -681,10 +938,34 @@ export async function activate(api) {
       if (detail?.sessionPrefs && typeof detail.sessionPrefs === "object") {
         sessionPrefs = detail.sessionPrefs;
       }
+      if (typeof detail?.titleTargetAvailable === "boolean") {
+        titleTargetAvailable = detail.titleTargetAvailable;
+      }
+      if (detail?.refresh === true) {
+        void refreshPrefs();
+        return;
+      }
       scheduleSync();
     },
     { signal: api.signal },
   );
+
+  doc.addEventListener(
+    "visibilitychange",
+    () => {
+      if (doc.visibilityState !== "hidden") {
+        void refreshPrefs();
+      }
+    },
+    { signal: api.signal },
+  );
+
+  // 轻量轮询同步后台 runAutoTitleSweep 完成状态与提供方可用性变化，避免生成完标题后行前 ✦ 残留至刷新
+  prefsPollTimer = window.setInterval(() => {
+    if (doc.visibilityState !== "hidden") {
+      void refreshPrefs();
+    }
+  }, 8000);
 
   void refreshPrefs();
   scheduleSync();
@@ -695,8 +976,11 @@ export async function activate(api) {
     unsubStorage?.();
     if (syncRaf) window.cancelAnimationFrame(syncRaf);
     if (reportTimer) window.clearTimeout(reportTimer);
+    if (titleChangeRefreshTimer) window.clearTimeout(titleChangeRefreshTimer);
     if (toastTimer) window.clearTimeout(toastTimer);
+    if (prefsPollTimer) window.clearInterval(prefsPollTimer);
     for (const [row] of [...mountedRowButtons]) removeRowButton(row);
+    for (const [row] of [...mountedRowBadges]) removeRowBadge(row);
     for (const node of [...mountedMenus]) node.remove();
     mountedMenus.clear();
     for (const [, mounted] of [...mountedGitButtons]) mounted.dispose();

@@ -9,6 +9,7 @@
 
 import { copyToClipboard, escapeHtml, invokeBackend, runStreamingJob } from "../shared/client.mjs";
 import {
+  CODEXHOST_AUTO_TITLE_MODEL_ID,
   CODEXHOST_PROVIDER_ID,
   COMMIT_STYLES,
   REASONING_EFFORTS,
@@ -16,6 +17,7 @@ import {
   TITLE_GENERATION_MODES,
   evaluateTargetAvailability,
   formatEndpointSubtitle,
+  hasUrlOriginChanged,
   normalizeSettings,
   providerMonogram,
   resolveEffectiveTarget,
@@ -29,6 +31,13 @@ const PLUS_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" st
 const CHEVRON_SVG = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5"/></svg>`;
 const CLOSE_SVG = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>`;
 const CHECK_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 8.4l3 3 6.6-6.8"/></svg>`;
+const PREFS_CHANGED_EVENT = "cx-text-gen:prefs-changed";
+
+function shouldShowOriginReuseGuard(w) {
+  if (!w || w.mode !== "edit" || !w.hasApiKey || w.clearKey) return false;
+  if (typeof w.apiKey === "string" && w.apiKey.trim()) return false;
+  return hasUrlOriginChanged(w.originalBaseUrl, w.baseUrl);
+}
 
 export async function mount(root, api) {
   const doc = root.ownerDocument;
@@ -43,6 +52,7 @@ export async function mount(root, api) {
     settings: normalizeSettings({}),
     providers: [],
     codexHost: { connected: false, enabled: true, harnesses: [], models: [] },
+    slots: {},
     activeSession: null,
     sessions: [],
     workspaces: [],
@@ -99,6 +109,14 @@ export async function mount(root, api) {
     }, 3200);
   }
 
+  function notifyInlineStateChanged(detail = { refresh: true }) {
+    try {
+      win.dispatchEvent(new CustomEvent(PREFS_CHANGED_EVENT, { detail }));
+    } catch {
+      // 忽略跨视图广播异常
+    }
+  }
+
   async function loadAll(refreshCodexHost = false) {
     try {
       const data = await invokeBackend(api, "state.load", { refreshCodexHost });
@@ -109,8 +127,13 @@ export async function mount(root, api) {
       }
       state.providers = Array.isArray(data?.providers) ? data.providers : [];
       state.codexHost = data?.codexHost || { connected: false, enabled: true, harnesses: [], models: [] };
+      state.slots = data?.slots && typeof data.slots === "object" ? data.slots : {};
       state.activeSession = data?.activeSession || null;
       state.loading = false;
+      notifyInlineStateChanged({
+        sessionPrefs: data?.sessionPrefs,
+        titleTargetAvailable: Boolean(data?.titleTargetAvailable),
+      });
       render();
       void loadSessions(false);
     } catch (error) {
@@ -151,6 +174,7 @@ export async function mount(root, api) {
         }
       }
       if (!silent) showToast(t().app.saved);
+      notifyInlineStateChanged({ refresh: true });
       render();
       return true;
     } catch (error) {
@@ -166,10 +190,12 @@ export async function mount(root, api) {
       mode: "add",
       step: 1,
       providerId: "",
+      originalBaseUrl: "",
       baseUrl: "",
       protocol: "openai-chat",
       apiKey: "",
       clearKey: false,
+      confirmReuseApiKey: false,
       hasApiKey: false,
       name: "",
       manualModelsText: "",
@@ -188,10 +214,12 @@ export async function mount(root, api) {
       mode: "edit",
       step: initialStep,
       providerId: provider.id,
+      originalBaseUrl: provider.baseUrl || "",
       baseUrl: provider.baseUrl || "",
       protocol: provider.protocol || "openai-chat",
       apiKey: "",
       clearKey: false,
+      confirmReuseApiKey: false,
       hasApiKey: Boolean(provider.hasApiKey),
       name: provider.name || "",
       manualModelsText: (provider.manualModels || []).join(", "),
@@ -218,6 +246,7 @@ export async function mount(root, api) {
         protocol: w.protocol,
         apiKey: w.apiKey,
         clearKey: w.clearKey,
+        confirmReuseApiKey: Boolean(w.confirmReuseApiKey),
         name: w.name,
         manualModels: w.manualModelsText,
         testConnection: true,
@@ -230,21 +259,26 @@ export async function mount(root, api) {
         w.providerId = saved.id;
         w.name = saved.name;
         w.baseUrl = saved.baseUrl;
+        w.originalBaseUrl = saved.baseUrl;
         w.hasApiKey = Boolean(saved.hasApiKey);
         w.apiKey = "";
         w.clearKey = false;
+        w.confirmReuseApiKey = false;
       }
 
       await loadAll(false);
+
+      const clearedNotice = res?.apiKeyClearedDueToOriginChange ? t().wizard.apiKeyClearedNotice : "";
 
       if (res?.ok) {
         const fetchedCount = Array.isArray(saved?.models) ? saved.models.length : 0;
         const manualCount = Array.isArray(saved?.manualModels) ? saved.manualModels.length : 0;
         w.connectedCount = fetchedCount > 0 ? fetchedCount : manualCount;
         w.usedManual = fetchedCount === 0 && manualCount > 0;
-        w.warning = res?.warning || "";
+        w.warning = [clearedNotice, res?.warning || ""].filter(Boolean).join(" ");
         w.step = 2;
       } else {
+        w.warning = clearedNotice;
         w.error = res?.error || "连接失败，请检查基础 URL 或手动补充模型 ID。";
       }
     } catch (error) {
@@ -257,20 +291,27 @@ export async function mount(root, api) {
 
   function renderModelPill(slot, target, { allowFollow = false } = {}) {
     const copy = t();
+    const slotState = state.slots?.[slot];
+    const slotIncompatible = Boolean(
+      slotState && (slotState.reason === "incompatible" || slotState.incompatibleReason),
+    );
     if (!target) {
       const label = allowFollow ? copy.app.followTextModel : copy.app.unset;
       return `
         <button type="button" class="tg-model-pill" data-action="open-picker" data-slot="${slot}">
           <span class="tg-model-pill-name">${escapeHtml(label)}</span>
+          ${slotIncompatible ? `<span class="tg-model-pill-unavail">${escapeHtml(copy.app.incompatible)}</span>` : ""}
         </button>
       `;
     }
-    const status = evaluateTargetAvailability(target, state.providers, state.codexHost);
+    const status = evaluateTargetAvailability(target, state.providers, state.codexHost, slot);
+    const unavailable = !status.available || slotIncompatible;
+    const isIncompatible = status.reason === "incompatible" || slotIncompatible;
     return `
       <button type="button" class="tg-model-pill" data-action="open-picker" data-slot="${slot}">
         <span class="tg-model-pill-badge">${escapeHtml(status.shortBadge || "AI")}</span>
         <span class="tg-model-pill-name">${escapeHtml(status.label || target.modelId)}</span>
-        ${!status.available ? `<span class="tg-model-pill-unavail">${escapeHtml(copy.app.unavailable)}</span>` : ""}
+        ${unavailable ? `<span class="tg-model-pill-unavail">${escapeHtml(isIncompatible ? copy.app.incompatible : copy.app.unavailable)}</span>` : ""}
       </button>
     `;
   }
@@ -327,7 +368,7 @@ export async function mount(root, api) {
             const totalModels = new Set([...(p.models || []), ...(p.manualModels || [])]).size;
             const mono = providerMonogram(p.name, p.baseUrl);
             const sub = formatEndpointSubtitle(p.baseUrl);
-            const protoTag = p.protocol === "anthropic" ? "A" : "O";
+            const protoTag = p.protocol === "anthropic" ? "A" : p.protocol === "gemini" ? "G" : "O";
             const statusBadge =
               p.lastStatus === "connected"
                 ? `<span class="tg-badge tg-badge-ok">${escapeHtml(fmt(copy.providers.modelCount, { count: totalModels }))}</span>`
@@ -682,12 +723,44 @@ export async function mount(root, api) {
     `;
   }
 
+  function resolveWorkbenchAvailability(mode) {
+    const activeSlot = slotForTask(mode);
+    const activeTarget = resolveEffectiveTarget(state.settings.routing, activeSlot);
+    const fallback = evaluateTargetAvailability(
+      activeTarget,
+      state.providers,
+      state.codexHost,
+      activeSlot,
+    );
+    const slotState = state.slots?.[activeSlot];
+    const isTitleOnly =
+      activeTarget?.providerId === CODEXHOST_PROVIDER_ID &&
+      activeTarget?.modelId === CODEXHOST_AUTO_TITLE_MODEL_ID;
+    const customTaskIncompatible = mode !== "title" && isTitleOnly;
+    if (
+      customTaskIncompatible ||
+      fallback.reason === "incompatible" ||
+      slotState?.reason === "incompatible" ||
+      slotState?.incompatibleReason
+    ) {
+      return {
+        ...fallback,
+        available: false,
+        reason: "incompatible",
+        incompatibleReason:
+          fallback.incompatibleReason ||
+          slotState?.incompatibleReason ||
+          "「CodexHost 内置轻量标题模型」仅适用于会话标题生成，当前任务请选择具体模型或自定义 API。",
+      };
+    }
+    return fallback;
+  }
+
   function renderWorkbench() {
     const copy = t();
     const wb = state.wb;
     const activeSlot = slotForTask(wb.mode);
-    const activeTarget = resolveEffectiveTarget(state.settings.routing, activeSlot);
-    const availability = evaluateTargetAvailability(activeTarget, state.providers, state.codexHost);
+    const availability = resolveWorkbenchAvailability(wb.mode);
 
     const modes = [
       { id: "title", label: copy.workbench.modeTitle },
@@ -853,7 +926,7 @@ export async function mount(root, api) {
 
         ${
           !availability.available
-            ? `<div class="tg-banner tg-banner-err" style="margin-bottom: 14px;">${escapeHtml(copy.workbench.noModelWarning)}</div>`
+            ? `<div class="tg-banner tg-banner-err" style="margin-bottom: 14px;">${escapeHtml(availability.incompatibleReason || copy.workbench.noModelWarning)}</div>`
             : ""
         }
 
@@ -928,8 +1001,10 @@ export async function mount(root, api) {
         ? fmt(copy.wizard.titleEdit, { name: w.name || formatEndpointSubtitle(w.baseUrl) })
         : copy.wizard.titleAdd;
 
+    const originReuseGuard = shouldShowOriginReuseGuard(w);
     const step1Body = `
       ${w.error ? `<div class="tg-banner tg-banner-err">${escapeHtml(w.error)}</div>` : ""}
+      ${w.warning ? `<div class="tg-banner">${escapeHtml(w.warning)}</div>` : ""}
       <div class="tg-field">
         <label>${escapeHtml(copy.wizard.baseUrlLabel)}</label>
         <input
@@ -940,6 +1015,24 @@ export async function mount(root, api) {
           placeholder="${escapeHtml(copy.wizard.baseUrlPlaceholder)}"
         />
       </div>
+
+      ${
+        originReuseGuard
+          ? `
+        <div class="tg-banner tg-banner-err" data-origin-reuse-warning="true">
+          <div>${escapeHtml(copy.wizard.originChangedWarn)}</div>
+          <label style="display: flex; align-items: center; gap: 8px; margin-top: 8px; cursor: pointer;">
+            <input
+              type="checkbox"
+              data-wiz-check="confirmReuseApiKey"
+              ${w.confirmReuseApiKey ? "checked" : ""}
+            />
+            <span>${escapeHtml(copy.wizard.originConfirmReuse)}</span>
+          </label>
+        </div>
+      `
+          : ""
+      }
 
       <div class="tg-field">
         <label>${escapeHtml(copy.wizard.protocolLabel)}</label>
@@ -958,6 +1051,13 @@ export async function mount(root, api) {
             data-action="wiz-protocol"
             data-protocol="anthropic"
           >${escapeHtml(copy.wizard.protocolAnthropic)}</button>
+          <button
+            type="button"
+            class="tg-seg-btn"
+            aria-pressed="${w.protocol === "gemini" ? "true" : "false"}"
+            data-action="wiz-protocol"
+            data-protocol="gemini"
+          >${escapeHtml(copy.wizard.protocolGemini)}</button>
         </div>
       </div>
 
@@ -1342,6 +1442,12 @@ export async function mount(root, api) {
   async function runWorkbenchGenerate() {
     const wb = state.wb;
     if (wb.running) return;
+    const availability = resolveWorkbenchAvailability(wb.mode);
+    if (!availability.available) {
+      wb.error = availability.incompatibleReason || t().workbench.noModelWarning;
+      render();
+      return;
+    }
     wb.running = true;
     wb.error = "";
     wb.visibleText = "";
@@ -1728,7 +1834,18 @@ export async function mount(root, api) {
       if (!el) return;
       if (el.hasAttribute("data-wiz") && state.wizard) {
         const key = el.getAttribute("data-wiz");
+        const wasGuarded = shouldShowOriginReuseGuard(state.wizard);
+        const wasConfirmed = Boolean(state.wizard.confirmReuseApiKey);
         state.wizard[key] = el.value;
+        if (key === "baseUrl" || key === "apiKey") {
+          if (key === "baseUrl") {
+            state.wizard.confirmReuseApiKey = false;
+          }
+          const nowGuarded = shouldShowOriginReuseGuard(state.wizard);
+          if (nowGuarded !== wasGuarded || (key === "baseUrl" && wasConfirmed)) {
+            render();
+          }
+        }
         return;
       }
       if (el.hasAttribute("data-picker-search") && state.picker) {
@@ -1758,6 +1875,11 @@ export async function mount(root, api) {
     async (event) => {
       const el = event.target;
       if (!el) return;
+      if (el.getAttribute("data-wiz-check") === "confirmReuseApiKey" && state.wizard) {
+        state.wizard.confirmReuseApiKey = Boolean(el.checked);
+        render();
+        return;
+      }
       if (el.hasAttribute("data-setting") && el.getAttribute("data-setting") !== "titleInstructions") {
         const key = el.getAttribute("data-setting");
         await saveSettingsPatch({ [key]: el.value });

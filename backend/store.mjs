@@ -12,6 +12,7 @@ import {
   PROVIDER_PROTOCOLS,
   createCodedError,
   formatEndpointSubtitle,
+  hasUrlOriginChanged,
   normalizeSessionPref,
 } from "../shared/contract.mjs";
 
@@ -69,7 +70,8 @@ export function maskSecrets(text, extraSecrets = []) {
   out = out
     .replace(/\b(?:sk-ant-|sk-|chc_|ghp_|gho_|AIza)[A-Za-z0-9._-]{8,}\b/gu, "***")
     .replace(/(authorization\s*[:=]\s*bearer\s+)[^\s,;]+/giu, "$1***")
-    .replace(/(x-api-key\s*[:=]\s*)[^\s,;]+/giu, "$1***");
+    .replace(/(x-api-key\s*[:=]\s*)[^\s,;]+/giu, "$1***")
+    .replace(/(x-goog-api-key\s*[:=]\s*)[^\s,;]+/giu, "$1***");
   return out;
 }
 
@@ -112,6 +114,23 @@ export function parseManualModels(input) {
   return [...new Set(cleaned)].slice(0, 128);
 }
 
+const writeLocks = new Map();
+
+/**
+ * 按目录与分组串行化读改写，避免并发偏好更新或提供方保存互相覆盖
+ */
+function withStoreLock(lockKey, task) {
+  const prev = writeLocks.get(lockKey) || Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  const tail = next.finally(() => {
+    if (writeLocks.get(lockKey) === tail) {
+      writeLocks.delete(lockKey);
+    }
+  });
+  writeLocks.set(lockKey, tail);
+  return next;
+}
+
 async function readJsonSafe(filePath, fallback) {
   try {
     const raw = await readFile(filePath, "utf8");
@@ -122,8 +141,10 @@ async function readJsonSafe(filePath, fallback) {
 }
 
 async function writePrivateJsonAtomic(filePath, value) {
-  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const dir = path.dirname(filePath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await chmod(dir, 0o700).catch(() => undefined);
+  const temp = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
   await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, {
     encoding: "utf8",
     mode: 0o600,
@@ -236,129 +257,148 @@ export async function getProviderWithSecret(dataDir, providerId) {
 
 /**
  * 新增或更新一个提供方配置与可选 API 密钥
+ * - 当编辑已有提供方且端点 Origin（协议、主机或端口）变化、未提供新密钥且未显式确认复用时，自动清除旧密钥防止泄漏
  */
 export async function upsertProvider(dataDir, input = {}) {
-  const [providers, creds] = await Promise.all([
-    readRawProviders(dataDir),
-    readRawCredentials(dataDir),
-  ]);
+  return withStoreLock(`${dataDir}:providers`, async () => {
+    const [providers, creds] = await Promise.all([
+      readRawProviders(dataDir),
+      readRawCredentials(dataDir),
+    ]);
 
-  const requestedId = typeof input.id === "string" ? input.id.trim() : "";
-  if (requestedId === CODEXHOST_PROVIDER_ID) {
-    throw createCodedError("INVALID_ARGUMENT", "不能覆盖内置 CodexHost 提供方 ID。");
-  }
+    const requestedId = typeof input.id === "string" ? input.id.trim() : "";
+    if (requestedId === CODEXHOST_PROVIDER_ID) {
+      throw createCodedError("INVALID_ARGUMENT", "不能覆盖内置 CodexHost 提供方 ID。");
+    }
 
-  const baseUrl = validateBaseUrl(input.baseUrl);
-  const protocol = PROVIDER_PROTOCOLS.includes(input.protocol) ? input.protocol : "openai-chat";
-  const rawName = typeof input.name === "string" ? input.name.trim().slice(0, 80) : "";
-  const name = rawName || formatEndpointSubtitle(baseUrl) || "Custom API";
-  const manualModels = parseManualModels(input.manualModels);
+    const baseUrl = validateBaseUrl(input.baseUrl);
+    const protocol = PROVIDER_PROTOCOLS.includes(input.protocol) ? input.protocol : "openai-chat";
+    const rawName = typeof input.name === "string" ? input.name.trim().slice(0, 80) : "";
+    const name = rawName || formatEndpointSubtitle(baseUrl) || "Custom API";
+    const manualModels = parseManualModels(input.manualModels);
 
-  const existingIndex = requestedId ? providers.findIndex((p) => p.id === requestedId) : -1;
-  if (existingIndex === -1 && providers.length >= MAX_PROVIDERS) {
-    throw createCodedError("LIMIT_EXCEEDED", `最多支持配置 ${MAX_PROVIDERS} 个文本生成器。`);
-  }
+    const existingIndex = requestedId ? providers.findIndex((p) => p.id === requestedId) : -1;
+    if (existingIndex === -1 && providers.length >= MAX_PROVIDERS) {
+      throw createCodedError("LIMIT_EXCEEDED", `最多支持配置 ${MAX_PROVIDERS} 个文本生成器。`);
+    }
 
-  const id =
-    existingIndex >= 0
-      ? providers[existingIndex].id
-      : `prov_${randomBytes(6).toString("hex")}`;
+    const id =
+      existingIndex >= 0
+        ? providers[existingIndex].id
+        : `prov_${randomBytes(6).toString("hex")}`;
 
-  const existing = existingIndex >= 0 ? providers[existingIndex] : null;
-  const endpointChanged = existing && (existing.baseUrl !== baseUrl || existing.protocol !== protocol);
+    const existing = existingIndex >= 0 ? providers[existingIndex] : null;
+    const endpointChanged = Boolean(
+      existing && (existing.baseUrl !== baseUrl || existing.protocol !== protocol),
+    );
+    const originChanged = Boolean(existing && hasUrlOriginChanged(existing.baseUrl, baseUrl));
+    const existingKey = existing ? creds[id] || "" : "";
 
-  const record = {
-    id,
-    name,
-    protocol,
-    baseUrl,
-    enabled: typeof input.enabled === "boolean" ? input.enabled : existing ? existing.enabled : true,
-    models: endpointChanged ? [] : existing?.models || [],
-    manualModels,
-    lastTestedAt: endpointChanged ? null : existing?.lastTestedAt ?? null,
-    lastStatus: endpointChanged ? "untested" : existing?.lastStatus || "untested",
-    lastError: endpointChanged ? "" : existing?.lastError || "",
-  };
+    const record = {
+      id,
+      name,
+      protocol,
+      baseUrl,
+      enabled: typeof input.enabled === "boolean" ? input.enabled : existing ? existing.enabled : true,
+      models: endpointChanged ? [] : existing?.models || [],
+      manualModels,
+      lastTestedAt: endpointChanged ? null : existing?.lastTestedAt ?? null,
+      lastStatus: endpointChanged ? "untested" : existing?.lastStatus || "untested",
+      lastError: endpointChanged ? "" : existing?.lastError || "",
+    };
 
-  if (existingIndex >= 0) {
-    providers[existingIndex] = record;
-  } else {
-    providers.push(record);
-  }
+    if (existingIndex >= 0) {
+      providers[existingIndex] = record;
+    } else {
+      providers.push(record);
+    }
 
-  if (input.clearKey === true) {
-    delete creds[id];
-  } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
-    creds[id] = input.apiKey.trim();
-  }
+    let apiKeyClearedDueToOriginChange = false;
+    if (input.clearKey === true) {
+      delete creds[id];
+    } else if (typeof input.apiKey === "string" && input.apiKey.trim()) {
+      creds[id] = input.apiKey.trim();
+    } else if (existing && existingKey && originChanged && input.confirmReuseApiKey !== true) {
+      // 协议、主机或端口变化且未提供新密钥或显式复用确认时，立即解绑旧凭据防止泄漏给新主机
+      delete creds[id];
+      apiKeyClearedDueToOriginChange = true;
+    }
 
-  await writeProvidersAndCredentials(dataDir, providers, creds);
-  return {
-    provider: toPublicProvider(record, creds[id] || ""),
-    secretRecord: { ...record, apiKey: creds[id] || "" },
-  };
+    await writeProvidersAndCredentials(dataDir, providers, creds);
+    return {
+      provider: toPublicProvider(record, creds[id] || ""),
+      secretRecord: { ...record, apiKey: creds[id] || "" },
+      apiKeyClearedDueToOriginChange,
+    };
+  });
 }
 
 /**
  * 写入提供方连通性测试与 /models 拉取结果
  */
 export async function updateProviderProbe(dataDir, providerId, { ok, models, error }) {
-  const [providers, creds] = await Promise.all([
-    readRawProviders(dataDir),
-    readRawCredentials(dataDir),
-  ]);
-  const index = providers.findIndex((p) => p.id === providerId);
-  if (index === -1) {
-    throw createCodedError("NOT_FOUND", "未找到指定文本生成器。");
-  }
-  const current = providers[index];
-  const next = {
-    ...current,
-    models: ok && Array.isArray(models) ? models.slice(0, 512) : current.models,
-    lastTestedAt: Date.now(),
-    lastStatus: ok ? "connected" : "error",
-    lastError: ok ? "" : maskSecrets(String(error || "连接失败"), creds[providerId] ? [creds[providerId]] : []).slice(0, 320),
-  };
-  providers[index] = next;
-  await writeProvidersAndCredentials(dataDir, providers, creds);
-  return toPublicProvider(next, creds[providerId] || "");
+  return withStoreLock(`${dataDir}:providers`, async () => {
+    const [providers, creds] = await Promise.all([
+      readRawProviders(dataDir),
+      readRawCredentials(dataDir),
+    ]);
+    const index = providers.findIndex((p) => p.id === providerId);
+    if (index === -1) {
+      throw createCodedError("NOT_FOUND", "未找到指定文本生成器。");
+    }
+    const current = providers[index];
+    const next = {
+      ...current,
+      models: ok && Array.isArray(models) ? models.slice(0, 512) : current.models,
+      lastTestedAt: Date.now(),
+      lastStatus: ok ? "connected" : "error",
+      lastError: ok ? "" : maskSecrets(String(error || "连接失败"), creds[providerId] ? [creds[providerId]] : []).slice(0, 320),
+    };
+    providers[index] = next;
+    await writeProvidersAndCredentials(dataDir, providers, creds);
+    return toPublicProvider(next, creds[providerId] || "");
+  });
 }
 
 /**
  * 启用或停用指定提供方
  */
 export async function toggleProviderEnabled(dataDir, providerId, enabled) {
-  const [providers, creds] = await Promise.all([
-    readRawProviders(dataDir),
-    readRawCredentials(dataDir),
-  ]);
-  const index = providers.findIndex((p) => p.id === providerId);
-  if (index === -1) {
-    throw createCodedError("NOT_FOUND", "未找到指定文本生成器。");
-  }
-  providers[index] = {
-    ...providers[index],
-    enabled: Boolean(enabled),
-  };
-  await writeProvidersAndCredentials(dataDir, providers, creds);
-  return toPublicProvider(providers[index], creds[providerId] || "");
+  return withStoreLock(`${dataDir}:providers`, async () => {
+    const [providers, creds] = await Promise.all([
+      readRawProviders(dataDir),
+      readRawCredentials(dataDir),
+    ]);
+    const index = providers.findIndex((p) => p.id === providerId);
+    if (index === -1) {
+      throw createCodedError("NOT_FOUND", "未找到指定文本生成器。");
+    }
+    providers[index] = {
+      ...providers[index],
+      enabled: Boolean(enabled),
+    };
+    await writeProvidersAndCredentials(dataDir, providers, creds);
+    return toPublicProvider(providers[index], creds[providerId] || "");
+  });
 }
 
 /**
  * 删除提供方及其对应的本机凭据
  */
 export async function deleteProvider(dataDir, providerId) {
-  const [providers, creds] = await Promise.all([
-    readRawProviders(dataDir),
-    readRawCredentials(dataDir),
-  ]);
-  const filtered = providers.filter((p) => p.id !== providerId);
-  if (filtered.length === providers.length) {
-    return false;
-  }
-  delete creds[providerId];
-  await writeProvidersAndCredentials(dataDir, filtered, creds);
-  return true;
+  return withStoreLock(`${dataDir}:providers`, async () => {
+    const [providers, creds] = await Promise.all([
+      readRawProviders(dataDir),
+      readRawCredentials(dataDir),
+    ]);
+    const filtered = providers.filter((p) => p.id !== providerId);
+    if (filtered.length === providers.length) {
+      return false;
+    }
+    delete creds[providerId];
+    await writeProvidersAndCredentials(dataDir, filtered, creds);
+    return true;
+  });
 }
 
 /**
@@ -386,33 +426,36 @@ export async function updateSessionTitlePref(dataDir, threadId, patch = {}) {
   if (!id) {
     throw createCodedError("INVALID_ARGUMENT", "缺少会话 ID。");
   }
-  const all = await readSessionTitlePrefs(dataDir);
-  const current = all[id] || normalizeSessionPref({});
-  const next = normalizeSessionPref({
-    ...current,
-    ...(typeof patch.mode === "string" ? { mode: patch.mode } : {}),
-    ...(typeof patch.generatedOnce === "boolean" ? { generatedOnce: patch.generatedOnce } : {}),
-    ...(typeof patch.hidden === "boolean" ? { hidden: patch.hidden } : {}),
-    ...(typeof patch.nativeTitle === "string" ? { nativeTitle: patch.nativeTitle } : {}),
-    ...(typeof patch.aiTitle === "string" ? { aiTitle: patch.aiTitle } : {}),
-    updatedAt: Date.now(),
-  });
-  all[id] = next;
+  return withStoreLock(`${dataDir}:session-prefs`, async () => {
+    const all = await readSessionTitlePrefs(dataDir);
+    const current = all[id] || normalizeSessionPref({});
+    const next = normalizeSessionPref({
+      ...current,
+      ...(typeof patch.mode === "string" ? { mode: patch.mode } : {}),
+      ...(typeof patch.generatedOnce === "boolean" ? { generatedOnce: patch.generatedOnce } : {}),
+      ...(typeof patch.hidden === "boolean" ? { hidden: patch.hidden } : {}),
+      ...(typeof patch.nativeTitle === "string" ? { nativeTitle: patch.nativeTitle } : {}),
+      ...(typeof patch.aiTitle === "string" ? { aiTitle: patch.aiTitle } : {}),
+      ...(typeof patch.manualTitle === "string" ? { manualTitle: patch.manualTitle } : {}),
+      updatedAt: Date.now(),
+    });
+    all[id] = next;
 
-  const entries = Object.entries(all);
-  if (entries.length > MAX_SESSION_PREFS) {
-    entries.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
-    const trimmed = Object.fromEntries(entries.slice(0, MAX_SESSION_PREFS));
+    const entries = Object.entries(all);
+    if (entries.length > MAX_SESSION_PREFS) {
+      entries.sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+      const trimmed = Object.fromEntries(entries.slice(0, MAX_SESSION_PREFS));
+      await writePrivateJsonAtomic(path.join(dataDir, SESSION_PREFS_FILE), {
+        version: 1,
+        sessions: trimmed,
+      });
+      return { pref: next, sessions: trimmed };
+    }
+
     await writePrivateJsonAtomic(path.join(dataDir, SESSION_PREFS_FILE), {
       version: 1,
-      sessions: trimmed,
+      sessions: all,
     });
-    return { pref: next, sessions: trimmed };
-  }
-
-  await writePrivateJsonAtomic(path.join(dataDir, SESSION_PREFS_FILE), {
-    version: 1,
-    sessions: all,
+    return { pref: next, sessions: all };
   });
-  return { pref: next, sessions: all };
 }

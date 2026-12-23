@@ -17,6 +17,98 @@ import {
 const HARNESS_PLUGIN_ROUTE_PREFIX = "codexhost/plugin-v1@";
 const DEFAULT_RPC_TIMEOUT_MS = 20_000;
 const EPHEMERAL_POLL_MS = 320;
+const CLEANUP_TIMEOUT_MS = 4_000;
+const NON_BODY_PHASES = new Set(["commentary", "reasoning", "thinking", "thought", "status", "plan"]);
+
+function normalizeEpochMs(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return num > 1e12 ? num : num * 1000;
+}
+
+function isSubagentThreadObject(thread) {
+  if (!thread || typeof thread !== "object") return false;
+  if (typeof thread.parentThreadId === "string" && thread.parentThreadId.trim().length > 0) {
+    return true;
+  }
+  if (typeof thread.threadSource === "string") {
+    const normalized = thread.threadSource.trim().toLowerCase();
+    if (
+      normalized.startsWith("subagent") ||
+      normalized === "guardian_review" ||
+      normalized === "guardian" ||
+      normalized === "memory_consolidation"
+    ) {
+      return true;
+    }
+  }
+  if (
+    typeof thread.source === "string" &&
+    thread.source.trim().toLowerCase().startsWith("subagent")
+  ) {
+    return true;
+  }
+  if (
+    thread.source &&
+    typeof thread.source === "object" &&
+    (thread.source.subAgent != null || thread.source.subagent != null)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isNonBodyItemPhase(phase) {
+  if (typeof phase !== "string") return false;
+  const clean = phase.trim().toLowerCase();
+  return clean.length > 0 && NON_BODY_PHASES.has(clean);
+}
+
+function createBridgeAbortError(message = "Request aborted") {
+  const err = createCodedError("ABORTED", message);
+  err.name = "AbortError";
+  return err;
+}
+
+async function raceWithAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    throw createBridgeAbortError("Request aborted");
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(createBridgeAbortError("Request aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function safeBounded(operation, timeoutMs = CLEANUP_TIMEOUT_MS) {
+  let timer;
+  try {
+    const opPromise = Promise.resolve().then(operation);
+    opPromise.catch(() => undefined);
+    return await Promise.race([
+      opPromise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 /**
  * 编码外部 Harness 的插件路由模型标识（与 shared-contracts/harness-route.ts 保持一致）
@@ -339,54 +431,233 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
   }
 
   /**
-   * 提取指定会话的首条用户消息与现有标题，用于高质量标题生成
+   * 全量读取本地 CodexHost 会话目录（不截断 40 条），供自动标题启动盘点做 fail-safe 保护
+   */
+  async function readCatalogThreads({ timeoutMs = 12_000, signal } = {}) {
+    try {
+      const catalog = await request(
+        "codexhost/thread/catalog/read",
+        { includeArchived: false },
+        { timeoutMs, signal },
+      );
+      if (!catalog || typeof catalog !== "object" || !Array.isArray(catalog.threads)) {
+        return { ok: false, threads: [] };
+      }
+      const archivedSet = new Set(
+        Array.isArray(catalog.archivedThreadIds) ? catalog.archivedThreadIds : [],
+      );
+      const threads = [];
+      for (const thread of catalog.threads) {
+        if (!thread || typeof thread !== "object" || typeof thread.id !== "string" || !thread.id.trim()) {
+          continue;
+        }
+        const threadId = thread.id.trim();
+        if (archivedSet.has(threadId)) continue;
+        const title =
+          (typeof thread.name === "string" && thread.name.trim()) ||
+          (typeof thread.title === "string" && thread.title.trim()) ||
+          "";
+        const preview = typeof thread.preview === "string" ? thread.preview.trim().slice(0, 240) : "";
+        const createdAt = normalizeEpochMs(thread.createdAt);
+        const updatedAt = normalizeEpochMs(thread.recencyAt ?? thread.updatedAt ?? thread.createdAt);
+        threads.push({
+          threadId,
+          title,
+          preview,
+          ...(createdAt !== undefined ? { createdAt } : {}),
+          ...(updatedAt !== undefined ? { updatedAt } : {}),
+        });
+      }
+      return { ok: true, threads };
+    } catch {
+      return { ok: false, threads: [] };
+    }
+  }
+
+  /**
+   * 订阅本地 CodexHost 客户端通道 /v1/events NDJSON 事件流（断连自动指数退避重连）
+   */
+  function subscribeEvents(onEvent, { signal } = {}) {
+    let closed = false;
+    let activeController = null;
+    let reconnectTimer = null;
+    let backoffMs = 1500;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      try {
+        activeController?.abort();
+      } catch {
+        // 忽略中止异常
+      }
+      activeController = null;
+    };
+
+    if (signal) {
+      if (signal.aborted) {
+        closed = true;
+        return cleanup;
+      }
+      signal.addEventListener("abort", cleanup, { once: true });
+    }
+
+    const scheduleReconnect = () => {
+      if (closed) return;
+      const delay = backoffMs;
+      backoffMs = Math.min(15_000, Math.round(backoffMs * 1.6));
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        void connectLoop();
+      }, delay);
+      reconnectTimer.unref?.();
+    };
+
+    const connectLoop = async () => {
+      if (closed) return;
+      const descriptor = await discoverHostDescriptor(clientHostsDir).catch(() => null);
+      if (closed) return;
+      if (!descriptor) {
+        scheduleReconnect();
+        return;
+      }
+
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        const res = await fetchImpl(`http://127.0.0.1:${descriptor.port}/v1/events`, {
+          method: "GET",
+          redirect: "error",
+          headers: {
+            authorization: `Bearer ${descriptor.token}`,
+            accept: "application/x-ndjson, application/json",
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) {
+          scheduleReconnect();
+          return;
+        }
+        backoffMs = 1500;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+        try {
+          while (!closed) {
+            const { value, done } = await reader.read();
+            if (done || closed) break;
+            buffer += decoder.decode(value, { stream: true });
+            let nlIdx = buffer.indexOf("\n");
+            while (nlIdx !== -1) {
+              const line = buffer.slice(0, nlIdx).trim();
+              buffer = buffer.slice(nlIdx + 1);
+              if (line) {
+                try {
+                  const parsed = JSON.parse(line);
+                  if (parsed && typeof parsed === "object") {
+                    onEvent(parsed);
+                  }
+                } catch {
+                  // 忽略非法行
+                }
+              }
+              nlIdx = buffer.indexOf("\n");
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => undefined);
+          reader.releaseLock();
+        }
+      } catch {
+        // 通道断开或宿主重启时自动重连
+      } finally {
+        if (activeController === controller) activeController = null;
+        if (!closed) scheduleReconnect();
+      }
+    };
+
+    void connectLoop();
+    return cleanup;
+  }
+
+  /**
+   * 提取指定会话的首条用户消息、现有标题与首轮/子智能体元信息，用于高质量且 fail-safe 的标题生成
    */
   async function readSessionContext(threadId) {
     const id = typeof threadId === "string" ? threadId.trim() : "";
     if (!id) throw createCodedError("INVALID_ARGUMENT", "缺少会话 ID。");
 
-    const [readRes, turnsRes] = await Promise.all([
-      request("thread/read", { threadId: id, includeTurns: false }).catch(() => null),
+    const [readOutcome, turnsOutcome] = await Promise.allSettled([
+      request("thread/read", { threadId: id, includeTurns: false }),
       request("thread/turns/list", {
         threadId: id,
         limit: 4,
         sortDirection: "asc",
         itemsView: "full",
-      }).catch(() => null),
+      }),
     ]);
 
-    const thread = readRes?.thread && typeof readRes.thread === "object" ? readRes.thread : {};
-    const title = (typeof thread.name === "string" && thread.name.trim())
-      || (typeof thread.title === "string" && thread.title.trim())
-      || "";
-    const cwd = typeof thread.cwd === "string" ? thread.cwd : "";
-    const preview = typeof thread.preview === "string" ? thread.preview.trim() : "";
+    const readRes = readOutcome.status === "fulfilled" ? readOutcome.value : null;
+    const turnsRes = turnsOutcome.status === "fulfilled" ? turnsOutcome.value : null;
+    const thread = readRes?.thread && typeof readRes.thread === "object" ? readRes.thread : null;
+    const threadReadOk = Boolean(thread);
+    const turnsReadOk = Boolean(
+      turnsRes && (Array.isArray(turnsRes.data) || Array.isArray(turnsRes.turns)),
+    );
+
+    const title =
+      (typeof thread?.name === "string" && thread.name.trim()) ||
+      (typeof thread?.title === "string" && thread.title.trim()) ||
+      "";
+    const cwd = typeof thread?.cwd === "string" ? thread.cwd : "";
+    const preview = typeof thread?.preview === "string" ? thread.preview.trim() : "";
+    const titleSource =
+      typeof thread?.titleSource === "string" && thread.titleSource.trim()
+        ? thread.titleSource.trim()
+        : typeof thread?.nameSource === "string" && thread.nameSource.trim()
+          ? thread.nameSource.trim()
+          : undefined;
+    const isSubagent = isSubagentThreadObject(thread);
+    const ephemeral = thread?.ephemeral === true;
 
     const turns = Array.isArray(turnsRes?.data)
       ? turnsRes.data
       : Array.isArray(turnsRes?.turns)
         ? turnsRes.turns
         : [];
+    const hasMoreTurns = Boolean(
+      turnsRes?.nextCursor || turnsRes?.hasMore === true || turns.length >= 4,
+    );
 
     const snippets = [];
     let firstUserMessage = "";
+    let completedAssistantTurns = 0;
     for (const turn of turns) {
       const items = Array.isArray(turn?.items) ? turn.items : [];
+      let turnHasAssistant = false;
       for (const item of items) {
         if (!item || typeof item !== "object") continue;
         if (item.type === "userMessage") {
           const text = extractMessageText(item);
           if (text) {
             if (!firstUserMessage) firstUserMessage = text.slice(0, 1200);
-            snippets.push(`User: ${text.slice(0, 1200)}`);
+            if (snippets.length < 3) snippets.push(`User: ${text.slice(0, 1200)}`);
           }
-        } else if (item.type === "agentMessage" && item.phase !== "commentary") {
+        } else if (item.type === "agentMessage" && !isNonBodyItemPhase(item.phase)) {
           const text = extractMessageText(item);
-          if (text && snippets.length < 3) snippets.push(`Assistant: ${text.slice(0, 600)}`);
+          if (text) {
+            turnHasAssistant = true;
+            if (snippets.length < 3) snippets.push(`Assistant: ${text.slice(0, 600)}`);
+          }
         }
-        if (snippets.length >= 3) break;
       }
-      if (snippets.length >= 3) break;
+      if (turnHasAssistant && turn?.status === "completed") {
+        completedAssistantTurns += 1;
+      }
     }
 
     const excerpt = snippets.length > 0 ? snippets.join("\n\n") : preview;
@@ -394,8 +665,17 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
       threadId: id,
       title,
       cwd,
+      preview,
       firstUserMessage: firstUserMessage || cleanUserExcerpt(preview).slice(0, 1200),
       excerpt: excerpt.slice(0, 3200),
+      ...(titleSource ? { titleSource } : {}),
+      ...(isSubagent ? { isSubagent: true } : {}),
+      ...(ephemeral ? { ephemeral: true } : {}),
+      threadReadOk,
+      turnsReadOk,
+      turnCount: turns.length,
+      completedAssistantTurns,
+      hasMoreTurns,
     };
   }
 
@@ -455,8 +735,15 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
       return text;
     }
 
-    // 路径 2：使用指定 CodexHost 模型开启一次性 ephemeral 只读会话，结束后强制清理
+    // 路径 2：使用指定 CodexHost 模型开启一次性 ephemeral 只读会话，带启动阶段取消与迟到清理护栏
+    if (signal?.aborted) {
+      throw createBridgeAbortError("Request aborted");
+    }
     const isOfficial = decoded.harnessId === "codex";
+    const baseInstructions = [
+      (systemPrompt || "").trim() || "You are a concise text generation assistant.",
+      "CRITICAL: Do not call any tools, do not inspect or modify files, and do not run shell commands. Output plain text only.",
+    ].join("\n\n");
     const startParams = isOfficial
       ? {
           cwd: safeCwd,
@@ -464,10 +751,14 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
           ephemeral: true,
           approvalPolicy: "never",
           permissions: ":read-only",
-          baseInstructions: systemPrompt || "You are a concise text generation assistant. Never run tools.",
+          runtimeWorkspaceRoots: [],
+          baseInstructions,
           developerInstructions: "",
           dynamicTools: [],
           config: {
+            "features.apps": false,
+            "features.hooks": false,
+            "features.plugins": false,
             "features.shell_tool": false,
             "features.multi_agent": false,
             "features.multi_agent_v2": false,
@@ -486,20 +777,53 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
           }),
         };
 
-    const started = await request("thread/start", startParams, { timeoutMs: 20_000, signal });
-    const threadId = started?.thread?.id;
-    if (typeof threadId !== "string" || !threadId) {
-      throw createCodedError("HOST_RPC_ERROR", "无法启动 CodexHost 临时生成会话。");
+    const cleanupEphemeralThread = async (targetThreadId, targetTurnId = "") => {
+      if (!targetThreadId) return;
+      if (targetTurnId) {
+        await safeBounded(
+          () => request("turn/interrupt", { threadId: targetThreadId, turnId: targetTurnId }, { timeoutMs: CLEANUP_TIMEOUT_MS }),
+          CLEANUP_TIMEOUT_MS,
+        );
+      }
+      await safeBounded(
+        () => request("thread/delete", { threadId: targetThreadId }, { timeoutMs: CLEANUP_TIMEOUT_MS }),
+        CLEANUP_TIMEOUT_MS,
+      );
+    };
+
+    const threadStartPromise = request("thread/start", startParams, { timeoutMs: 20_000, signal });
+    threadStartPromise.catch(() => undefined);
+
+    let threadId = "";
+    try {
+      const started = await raceWithAbort(threadStartPromise, signal);
+      threadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
+      if (!threadId) {
+        throw createCodedError("HOST_RPC_ERROR", "无法启动 CodexHost 临时生成会话。");
+      }
+    } catch (error) {
+      // 若在 thread/start 返回前已取消或超时，仍为迟到的临时线程补做有界清理
+      void threadStartPromise
+        .then(async (lateStarted) => {
+          const lateId = typeof lateStarted?.thread?.id === "string" ? lateStarted.thread.id : "";
+          if (lateId) await cleanupEphemeralThread(lateId);
+        })
+        .catch(() => undefined);
+      throw error;
     }
 
     let turnId = "";
+    let pendingTurnStart = null;
     const deadline = Date.now() + timeoutMs;
     try {
+      if (signal?.aborted) {
+        throw createBridgeAbortError("Request aborted");
+      }
       const promptText = isOfficial
         ? userPrompt
         : `${systemPrompt ? `${systemPrompt}\n\n` : ""}Do not run any tools or edit any files. Respond with text only.\n\n${userPrompt}`;
 
-      const turnStarted = await request(
+      pendingTurnStart = request(
         "turn/start",
         {
           threadId,
@@ -507,6 +831,10 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
         },
         { timeoutMs: 20_000, signal },
       );
+      pendingTurnStart.catch(() => undefined);
+
+      const turnStarted = await raceWithAbort(pendingTurnStart, signal);
+      pendingTurnStart = null;
       turnId = typeof turnStarted?.turn?.id === "string" ? turnStarted.turn.id : "";
 
       let emittedLen = 0;
@@ -514,9 +842,15 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
 
       while (Date.now() < deadline) {
         if (signal?.aborted) {
-          throw new Error("Aborted");
+          throw createBridgeAbortError("Request aborted");
         }
-        await new Promise((r) => setTimeout(r, EPHEMERAL_POLL_MS));
+        await raceWithAbort(
+          new Promise((resolve) => {
+            const timer = setTimeout(resolve, EPHEMERAL_POLL_MS);
+            timer.unref?.();
+          }),
+          signal,
+        );
         const snap = await readSnapshot(threadId, { timeoutMs: 12_000, signal }).catch(() => null);
         if (!snap) continue;
 
@@ -544,6 +878,9 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
             if (status === "failed" && !latestText) {
               throw createCodedError("PROVIDER_ERROR", "CodexHost 模型生成失败。");
             }
+            if ((status === "interrupted" || status === "cancelled") && signal?.aborted) {
+              throw createBridgeAbortError("Request aborted");
+            }
             return latestText;
           }
         }
@@ -552,10 +889,17 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
       if (latestText) return latestText;
       throw createCodedError("TIMEOUT", "CodexHost 模型生成超时。");
     } finally {
-      if (turnId) {
-        await request("turn/interrupt", { threadId, turnId }, { timeoutMs: 4000 }).catch(() => undefined);
+      if (pendingTurnStart && !turnId) {
+        // 若在 turn/start 返回前取消，为迟到返回的 turnId 补发有界中断与线程清理
+        const lateTurnPromise = pendingTurnStart;
+        void lateTurnPromise
+          .then(async (lateRes) => {
+            const lateTurnId = typeof lateRes?.turn?.id === "string" ? lateRes.turn.id : "";
+            await cleanupEphemeralThread(threadId, lateTurnId);
+          })
+          .catch(() => undefined);
       }
-      await request("thread/delete", { threadId }, { timeoutMs: 5000 }).catch(() => undefined);
+      await cleanupEphemeralThread(threadId, turnId);
     }
   }
 
@@ -595,6 +939,8 @@ export function createCodexHostBridge(codexHostDataDir, fetchImpl = globalThis.f
     isConnected,
     inspectModels,
     listSessionsAndWorkspaces,
+    readCatalogThreads,
+    subscribeEvents,
     readSessionContext,
     renameSession,
     generateNativeTitle,
@@ -634,7 +980,7 @@ function extractLatestAgentText(turn) {
   const parts = [];
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
-    if (item.type === "agentMessage" && item.phase !== "commentary") {
+    if (item.type === "agentMessage" && !isNonBodyItemPhase(item.phase)) {
       const t = extractMessageText(item);
       if (t) parts.push(t);
     }

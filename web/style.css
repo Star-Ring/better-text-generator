@@ -1,10 +1,81 @@
-/* CH Web 宿主内联按键与菜单样式（克制融入原生界面，绝不改写宿主自有布局） */
+/* CH Web 宿主内联按键、来源徽标与菜单样式（克制融入原生界面，绝不叠盖智能体图标或挤压左对齐） */
 
-.cx-tg-row-btn-host {
+:root {
+  --cx-tg-ai-color: #7c5cff;
+  --cx-tg-manual-color: #c27803;
+}
+
+body[data-ds-dark-theme] {
+  --cx-tg-ai-color: #a78bfa;
+  --cx-tg-manual-color: #e0ae58;
+}
+
+/* 左侧留白槽落位（顶层缩进工作区行）：位于智能体图标左侧，保证所有图标与标题严格垂直对齐 */
+.cx-tg-row-btn-host[data-placement="gutter"],
+.cx-tg-row-badge-host[data-placement="gutter"] {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  inset-inline-start: -23px;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  margin: 0;
+  pointer-events: auto;
+}
+
+/* 无左侧缩进槽（置顶/平铺/子会话行）：绝不叠盖智能体图标，快捷按键随行尾操作区悬停出现 */
+.cx-tg-row-btn-host[data-placement="trailing"] {
+  position: static;
+  transform: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex-shrink: 0;
-  margin-right: 4px;
+  margin: 0;
+  pointer-events: auto;
+}
+
+/* 兜底 DOM（无原生 [data-row-actions] 容器时）仍靠右悬停显隐，绝不盖住左侧图标 */
+.cx-tg-row-btn-host[data-placement="trailing"][data-in-actions="false"] {
+  margin-inline-start: auto;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+[role="treeitem"]:is(:hover, :focus-within)
+  .cx-tg-row-btn-host[data-placement="trailing"][data-in-actions="false"],
+.cx-tg-row-btn-host[data-placement="trailing"][data-in-actions="false"]:has([data-busy="true"]) {
+  opacity: 1;
+}
+
+/* 正在生成标题时，保持行尾操作区可见以展示旋转反馈 */
+[role="treeitem"]:has(.cx-tg-row-btn[data-busy="true"]) [data-row-actions] {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* 无左侧缩进槽时的只读来源徽标：置于 .titleGroup 尾部（order: 2），不动左边缘也不盖图标 */
+.cx-tg-row-badge-host[data-placement="trailing"] {
+  position: static;
+  transform: none;
+  order: 2;
+  flex: none;
+  margin-inline: 4px 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+/* 移动端抽屉与折叠摘要行保持单一 44px 更多菜单入口，隐藏行内快捷生成按键 */
+[data-phone-drawer] .cx-tg-row-btn-host,
+[data-phone-drawer]
+  [role="treeitem"]:has(> [data-thread-summary])
+  .cx-tg-row-badge-host[data-placement="gutter"] {
+  display: none;
 }
 
 .cx-tg-row-btn {
@@ -12,29 +83,49 @@
   border: none;
   background: transparent;
   color: var(--cx-page-text-muted, currentColor);
-  opacity: 0.62;
-  width: 20px;
-  height: 20px;
+  opacity: 0.44;
+  width: 18px;
+  height: 18px;
   padding: 0;
   border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: opacity 120ms ease, background 120ms ease, color 120ms ease, transform 120ms ease;
+  transition:
+    opacity 120ms ease,
+    background 120ms ease,
+    color 120ms ease,
+    transform 120ms ease;
 }
 
-[role="treeitem"]:hover .cx-tg-row-btn,
+.cx-tg-row-btn-host[data-placement="trailing"] .cx-tg-row-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  opacity: 0.72;
+}
+
+.cx-tg-row-btn[data-origin="ai"] {
+  color: var(--cx-tg-ai-color);
+  opacity: 0.85;
+}
+
+[role="treeitem"]:hover .cx-tg-row-btn {
+  opacity: 0.92;
+  color: var(--cx-tg-ai-color);
+}
+
 .cx-tg-row-btn:hover,
 .cx-tg-row-btn:focus-visible {
   opacity: 1;
-  color: var(--cx-page-accent, #5e72d8);
-  background: color-mix(in srgb, var(--cx-page-accent, #5e72d8) 14%, transparent);
+  color: var(--cx-tg-ai-color);
+  background: color-mix(in srgb, var(--cx-tg-ai-color) 14%, transparent);
 }
 
 .cx-tg-row-btn[data-busy="true"] {
   opacity: 1;
-  color: var(--cx-page-accent, #5e72d8);
+  color: var(--cx-tg-ai-color);
   cursor: progress;
 }
 
@@ -42,9 +133,45 @@
   animation: cxTgSpin 1s linear infinite;
 }
 
+/* 只读标题来源徽标：明确区分 AI 生成（紫色 ✦）与人工设置（琥珀色 ✎），不可误点覆盖 */
+.cx-tg-row-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+  user-select: none;
+  transition: opacity 120ms ease;
+}
+
+.cx-tg-row-badge-host[data-placement="trailing"] .cx-tg-row-badge {
+  width: 16px;
+  height: 16px;
+}
+
+.cx-tg-row-badge[data-origin="ai"] {
+  color: var(--cx-tg-ai-color);
+  opacity: 0.84;
+}
+
+.cx-tg-row-badge[data-origin="manual"] {
+  color: var(--cx-tg-manual-color);
+  opacity: 0.84;
+}
+
+[role="treeitem"]:hover .cx-tg-row-badge {
+  opacity: 1;
+}
+
 @keyframes cxTgSpin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 /* 会话更多菜单注入项 */
@@ -74,7 +201,9 @@
   height: 16px;
   flex-shrink: 0;
   color: var(--cx-page-accent, #5e72d8);
-  transition: color 140ms ease, opacity 140ms ease;
+  transition:
+    color 140ms ease,
+    opacity 140ms ease;
 }
 
 .cx-tg-web-menuitem[data-ai="false"] .cx-tg-web-menuitem-icon {
@@ -97,7 +226,11 @@
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
   opacity: 0.8;
-  transition: color 140ms ease, border-color 140ms ease, background 140ms ease, opacity 140ms ease;
+  transition:
+    color 140ms ease,
+    border-color 140ms ease,
+    background 140ms ease,
+    opacity 140ms ease;
 }
 
 .cx-tg-web-menuitem[data-ai="true"] .cx-tg-web-menuitem-pill {
@@ -127,7 +260,9 @@
   justify-content: center;
   cursor: pointer;
   opacity: 0.78;
-  transition: opacity 120ms ease, background 120ms ease;
+  transition:
+    opacity 120ms ease,
+    background 120ms ease;
 }
 
 .cx-tg-git-btn:hover {

@@ -13,16 +13,27 @@ const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 10_000;
 const MAX_DIFF_CHARS = 16_000;
 
-async function runGit(cwd, args) {
+async function runGit(cwd, args, signal) {
+  if (signal?.aborted) {
+    const err = createCodedError("ABORTED", "Git inspection aborted");
+    err.name = "AbortError";
+    throw err;
+  }
   try {
     const { stdout } = await execFileAsync("git", args, {
       cwd,
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: 4 * 1024 * 1024,
       windowsHide: true,
+      ...(signal ? { signal } : {}),
     });
     return String(stdout ?? "");
   } catch (error) {
+    if (signal?.aborted || error?.name === "AbortError" || error?.code === "ABORT_ERR") {
+      const err = createCodedError("ABORTED", "Git inspection aborted");
+      err.name = "AbortError";
+      throw err;
+    }
     const stderr = String(error?.stderr || error?.message || "git command failed").trim();
     throw createCodedError("GIT_ERROR", stderr.slice(0, 320));
   }
@@ -38,9 +49,12 @@ function truncateText(text, maxChars = MAX_DIFF_CHARS) {
 }
 
 /**
- * 读取本地 Git 仓库的分支、状态、最近提交与差异，用于提交信息、PR 描述与分支名生成
+ * 读取本地 Git 仓库的分支、状态、最近提交与差异，用于提交信息、PR 描述与分支名生成（支持 AbortSignal 取消）
  */
-export async function inspectGitRepository(repoPath, { scope = "auto", baseBranch = "" } = {}) {
+export async function inspectGitRepository(
+  repoPath,
+  { scope = "auto", baseBranch = "", signal } = {},
+) {
   const trimmed = typeof repoPath === "string" ? repoPath.trim() : "";
   if (!trimmed) {
     throw createCodedError("INVALID_ARGUMENT", "请提供本地 Git 仓库路径。");
@@ -51,9 +65,9 @@ export async function inspectGitRepository(repoPath, { scope = "auto", baseBranc
     throw createCodedError("INVALID_ARGUMENT", `目录不存在：${resolved}`);
   }
 
-  const topLevel = (await runGit(resolved, ["rev-parse", "--show-toplevel"])).trim();
-  const branch = (await runGit(topLevel, ["rev-parse", "--abbrev-ref", "HEAD"])).trim();
-  const statusRaw = await runGit(topLevel, ["status", "--porcelain=v1"]);
+  const topLevel = (await runGit(resolved, ["rev-parse", "--show-toplevel"], signal)).trim();
+  const branch = (await runGit(topLevel, ["rev-parse", "--abbrev-ref", "HEAD"], signal)).trim();
+  const statusRaw = await runGit(topLevel, ["status", "--porcelain=v1"], signal);
 
   const stagedFiles = [];
   const unstagedFiles = [];
@@ -66,43 +80,58 @@ export async function inspectGitRepository(repoPath, { scope = "auto", baseBranc
     if (y !== " ") unstagedFiles.push(`${y} ${file}`);
   }
 
-  const recentCommitsRaw = await runGit(topLevel, [
-    "log",
-    "-n",
-    "8",
-    "--pretty=format:%h %s",
-  ]).catch(() => "");
+  const recentCommitsRaw = await runGit(
+    topLevel,
+    ["log", "-n", "8", "--pretty=format:%h %s"],
+    signal,
+  ).catch((err) => {
+    if (signal?.aborted || err?.code === "ABORTED") throw err;
+    return "";
+  });
   const recentCommits = recentCommitsRaw
     .split(/\r?\n/u)
     .map((line) => line.trim())
     .filter(Boolean);
 
+  const ignoreGitFail = (err) => {
+    if (signal?.aborted || err?.code === "ABORTED") throw err;
+    return "";
+  };
+
   // 解析用于提交信息生成的 diff
   let diffSource = scope;
   let diffBody = "";
   if (scope === "staged") {
-    diffBody = await runGit(topLevel, ["diff", "--cached", "--no-color"]).catch(() => "");
+    diffBody = await runGit(topLevel, ["diff", "--cached", "--no-color"], signal).catch(ignoreGitFail);
   } else if (scope === "unstaged") {
-    diffBody = await runGit(topLevel, ["diff", "--no-color"]).catch(() => "");
+    diffBody = await runGit(topLevel, ["diff", "--no-color"], signal).catch(ignoreGitFail);
   } else {
-    const stagedDiff = await runGit(topLevel, ["diff", "--cached", "--no-color"]).catch(() => "");
+    const stagedDiff = await runGit(topLevel, ["diff", "--cached", "--no-color"], signal).catch(ignoreGitFail);
     if (stagedDiff.trim()) {
       diffSource = "staged";
       diffBody = stagedDiff;
     } else {
       diffSource = "unstaged";
-      diffBody = await runGit(topLevel, ["diff", "--no-color"]).catch(() => "");
+      diffBody = await runGit(topLevel, ["diff", "--no-color"], signal).catch(ignoreGitFail);
     }
   }
 
   // 检测基线分支以供 PR 描述使用
   let detectedBase = typeof baseBranch === "string" ? baseBranch.trim() : "";
   if (!detectedBase) {
-    const symref = await runGit(topLevel, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).catch(() => "");
+    const symref = await runGit(
+      topLevel,
+      ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+      signal,
+    ).catch(ignoreGitFail);
     if (symref.trim()) {
       detectedBase = symref.trim();
     } else {
-      const branchesRaw = await runGit(topLevel, ["branch", "--format=%(refname:short)"]).catch(() => "");
+      const branchesRaw = await runGit(
+        topLevel,
+        ["branch", "--format=%(refname:short)"],
+        signal,
+      ).catch(ignoreGitFail);
       const localBranches = branchesRaw.split(/\r?\n/u).map((b) => b.trim()).filter(Boolean);
       detectedBase = localBranches.includes("main")
         ? "main"
@@ -116,16 +145,16 @@ export async function inspectGitRepository(repoPath, { scope = "auto", baseBranc
   let prDiffStat = "";
   let prDiff = "";
   if (detectedBase && detectedBase !== branch) {
-    const prLog = await runGit(topLevel, [
-      "log",
-      `${detectedBase}..HEAD`,
-      "--pretty=format:%h %s",
-      "-n",
-      "25",
-    ]).catch(() => "");
+    const prLog = await runGit(
+      topLevel,
+      ["log", `${detectedBase}..HEAD`, "--pretty=format:%h %s", "-n", "25"],
+      signal,
+    ).catch(ignoreGitFail);
     prCommits = prLog.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean);
-    prDiffStat = (await runGit(topLevel, ["diff", "--stat", `${detectedBase}...HEAD`]).catch(() => "")).trim();
-    prDiff = await runGit(topLevel, ["diff", "--no-color", `${detectedBase}...HEAD`]).catch(() => "");
+    prDiffStat = (
+      await runGit(topLevel, ["diff", "--stat", `${detectedBase}...HEAD`], signal).catch(ignoreGitFail)
+    ).trim();
+    prDiff = await runGit(topLevel, ["diff", "--no-color", `${detectedBase}...HEAD`], signal).catch(ignoreGitFail);
   }
 
   const diffTrimmed = truncateText(diffBody, MAX_DIFF_CHARS);

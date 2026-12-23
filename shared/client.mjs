@@ -3,6 +3,7 @@
  * 统一对所有 RPC params 执行严格 JSON 清洗，彻底杜绝 undefined / NaN / Infinity 触发宿主 jsonValueSchema 报错
  */
 
+import { createCodedError } from "./contract.mjs";
 import { computeStreamDisplay } from "./stream-buffer.mjs";
 
 const POLL_INTERVAL_MS = 110;
@@ -40,11 +41,27 @@ export function sanitizeJsonValue(value) {
 }
 
 /**
- * 统一安全的后端调用入口，确保 params 永远是严格合法的 JSON 对象/值
+ * 解包后端内联业务错误，避免宿主 RPC 将异常消息脱敏为通用 "Extension backend could not complete the call"
  */
-export function invokeBackend(api, method, params) {
+export function unwrapBackendResult(result) {
+  if (result && typeof result === "object" && result.__btgError === true) {
+    throw createCodedError(
+      typeof result.code === "string" && result.code ? result.code : "BACKEND_ERROR",
+      typeof result.message === "string" && result.message
+        ? result.message
+        : "Extension backend call failed",
+    );
+  }
+  return result;
+}
+
+/**
+ * 统一安全的后端调用入口，确保 params 永远是严格合法的 JSON 对象/值并透传可读业务错误
+ */
+export async function invokeBackend(api, method, params) {
   const safeParams = params === undefined ? {} : sanitizeJsonValue(params);
-  return api.backend.invoke(method, safeParams);
+  const result = await api.backend.invoke(method, safeParams);
+  return unwrapBackendResult(result);
 }
 
 /**

@@ -1,5 +1,6 @@
 .DS_Store
 *.zip
+dist/
 *.log
 .env
 .env.*
